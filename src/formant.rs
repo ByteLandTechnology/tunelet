@@ -533,7 +533,7 @@ impl Formant {
     /// The function subtracts the product of the previous sample and the
     /// glottal coefficient. It uses the common signed rounding rule.
     #[inline]
-    pub(crate) fn remove_glottal(&self, sample: i32, previous: i32) -> i32 {
+    fn remove_glottal(&self, sample: i32, previous: i32) -> i32 {
         sample.saturating_sub(round_q14(i64::from(previous) * i64::from(self.glottal)))
     }
     /// Puts the glottal envelope back from a Q14 excitation and the previous

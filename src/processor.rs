@@ -786,7 +786,7 @@ impl Processor {
         events: &'a [TimedEvent],
     ) -> Result<ValidatedEvents<'a>, Error> {
         self.check_block(frames)?;
-        ValidatedEvents::new(events, frames, self.config)
+        ValidatedEvents::new(events, frames)
     }
 
     /// Enforces the prepared block limit for each call.

@@ -324,9 +324,7 @@ impl WasmProcessor {
         Error::check_length(frames, right.length() as usize)?;
         self.processor.check_block(frames)?;
         let events = match events {
-            Some(events) => {
-                decode_events(&mut self.events, events, frames, self.processor.config())?
-            }
+            Some(events) => decode_events(&mut self.events, events, frames)?,
             None => &[],
         };
         input.copy_to(&mut self.input[..frames]);
@@ -360,9 +358,7 @@ impl WasmProcessor {
         let frames = audio.length() as usize;
         self.processor.check_block(frames)?;
         let events = match events {
-            Some(events) => {
-                decode_events(&mut self.events, events, frames, self.processor.config())?
-            }
+            Some(events) => decode_events(&mut self.events, events, frames)?,
             None => &[],
         };
         audio.copy_to(&mut self.input[..frames]);
@@ -401,9 +397,7 @@ impl WasmProcessor {
         Error::check_length(frames, right.length() as usize)?;
         self.processor.check_block(frames)?;
         let events = match events {
-            Some(events) => {
-                decode_events(&mut self.events, events, frames, self.processor.config())?
-            }
+            Some(events) => decode_events(&mut self.events, events, frames)?,
             None => &[],
         };
         input.copy_to(&mut self.input_f32[..frames]);
@@ -438,9 +432,7 @@ impl WasmProcessor {
         let frames = audio.length() as usize;
         self.processor.check_block(frames)?;
         let events = match events {
-            Some(events) => {
-                decode_events(&mut self.events, events, frames, self.processor.config())?
-            }
+            Some(events) => decode_events(&mut self.events, events, frames)?,
             None => &[],
         };
         audio.copy_to(&mut self.input_f32[..frames]);
@@ -471,9 +463,7 @@ impl WasmProcessor {
     ) -> Result<(), JsError> {
         let frames = self.check_frames(frames)?;
         let events = match events {
-            Some(events) => {
-                decode_events(&mut self.events, events, frames, self.processor.config())?
-            }
+            Some(events) => decode_events(&mut self.events, events, frames)?,
             None => &[],
         };
         self.processor.process_planar_f32(
@@ -505,9 +495,7 @@ impl WasmProcessor {
     ) -> Result<(), JsError> {
         let frames = self.check_frames(frames)?;
         let events = match events {
-            Some(events) => {
-                decode_events(&mut self.events, events, frames, self.processor.config())?
-            }
+            Some(events) => decode_events(&mut self.events, events, frames)?,
             None => &[],
         };
         self.processor
@@ -1044,7 +1032,6 @@ fn decode_events(
     buffer: &mut Vec<TimedEvent>,
     events: Ts<BlockEvents>,
     frames: usize,
-    config: ProcessorConfig,
 ) -> Result<&[TimedEvent], JsError> {
     let value = JsValue::from(events);
     let Some(array) = value.dyn_ref::<Array>() else {
@@ -1061,7 +1048,7 @@ fn decode_events(
             Ok(())
         })?;
     }
-    ValidatedEvents::new(buffer, frames, config)?;
+    ValidatedEvents::new(buffer, frames)?;
     Ok(buffer)
 }
 

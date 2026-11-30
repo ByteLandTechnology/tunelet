@@ -1142,8 +1142,6 @@ impl Resynthesis {
         self.correction = Q14::ONE;
         self.dwell = Q14::ZERO;
         self.scale_initialized = false;
-        self.previous_scale_index = 0;
-        self.previous_octave = 0;
     }
 
     /// Applies a MIDI event that the API or the block code checked before.
@@ -1295,12 +1293,6 @@ impl Resynthesis {
         self.formant
             .envelope(self.formant_position, max_frequency_hz, input, output)
     }
-    /// Clears the dwell progress and the previous target bin.
-    fn reset_dwell(&mut self) {
-        self.dwell = Q14::ZERO;
-        self.previous_scale_index = 0;
-        self.previous_octave = 0;
-    }
 
     /// Maps the current dwell progress to a Q14 half-life decay coefficient.
     ///
@@ -1350,7 +1342,7 @@ impl Resynthesis {
                 self.octave = 0;
                 target = self.shift.mul(period);
                 if target <= Q6::ZERO {
-                    self.reset_dwell();
+                    self.dwell = Q14::ZERO;
                     return None;
                 }
                 while table_period(1) > target {
@@ -1361,7 +1353,7 @@ impl Resynthesis {
                     }
                 }
                 if target <= Q6::ZERO {
-                    self.reset_dwell();
+                    self.dwell = Q14::ZERO;
                     return None;
                 }
                 self.scale_initialized = true;
@@ -1373,7 +1365,7 @@ impl Resynthesis {
             });
             if target <= Q6::ZERO {
                 self.scale_initialized = false;
-                self.reset_dwell();
+                self.dwell = Q14::ZERO;
                 return None;
             }
             while table_period(self.scale_index + 1) < target {
