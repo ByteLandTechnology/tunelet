@@ -1206,13 +1206,13 @@ impl Resynthesis {
         (self.correction.to_bits() as f64 / 16384.0) as f32
     }
     /// Returns the selected correction pitch class in the octave that is
-    /// nearest to the reported input.
+    /// nearest to `estimate`.
     ///
     /// If correction is disabled, the active table is empty or no target is
-    /// selected, returns the fractional MIDI note of the input. If the input
-    /// is not reported as voiced, returns `None`.
-    pub(crate) fn target_note(&self) -> Option<f32> {
-        let midi = self.estimate().midi_note()?;
+    /// selected, returns the fractional MIDI note of `estimate`. If `estimate`
+    /// is not voiced, returns `None`.
+    pub(crate) fn target_note(&self, estimate: PitchEstimate) -> Option<f32> {
+        let midi = estimate.midi_note()?;
         if self.config.correction.enabled && self.scale_initialized && self.scale.count != 0 {
             let class = self.scale.notes[self.scale_index] as f32;
             Some(class + ((midi - class) / 12.0).round() * 12.0)
