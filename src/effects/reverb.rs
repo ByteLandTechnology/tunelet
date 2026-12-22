@@ -589,13 +589,62 @@ impl Reverb {
     }
 }
 
-/// Estimates a finite tail budget from the tap layout and a -60 dBFS (1e-3)
-/// decay threshold.
+/// The longest reverb tail budget in seconds.
 ///
-/// The function models outer comb loops and short allpass sections separately
-/// for each [`ReverbMode`]. Fixed-point limit cycles below -60 dBFS can
-/// continue after this budget. If the stage is disabled or the mix is zero,
-/// the function returns zero.
+/// LargeHall can decay for almost one hour at the maximum controls. This limit
+/// keeps the budget finite for the host.
+const MAX_TAIL_SECONDS: usize = 240;
+
+/// The amplitude at which the tail budget ends, which is -60 dBFS.
+const TAIL_THRESHOLD: f64 = 1e-3;
+
+/// Returns the largest gain of one allpass section for a signal that decays
+/// by `exp(-decay)` in each frame.
+///
+/// `frames` is the delay of the section without the delays of the sections
+/// inside it. `inner` is the product of the gains of those sections. If the
+/// section itself decays more slowly than the signal, the gain is infinite.
+fn allpass_gain(frames: usize, coefficient: f64, inner: f64, decay: f64) -> f64 {
+    let path = (frames as f64 * decay).exp() * inner;
+    if coefficient * path < 1.0 {
+        (path - coefficient) / (1.0 - coefficient * path)
+    } else {
+        f64::INFINITY
+    }
+}
+
+/// Returns the frames that a feedback loop needs to decay to
+/// [`TAIL_THRESHOLD`].
+///
+/// `frames` is the loop delay without the delays of its allpass sections, and
+/// `feedback` is the gain of one turn. `sections` returns the product of the
+/// allpass gains for a decay in each frame. The function finds the slowest
+/// decay that the loop can have. The start amplitude includes the resonance
+/// gain of the loop and a factor of two for the allpass sections.
+fn loop_frames(frames: usize, feedback: f64, sections: impl Fn(f64) -> f64) -> usize {
+    let mut slow = 0.0;
+    let mut fast = 1.0;
+    for _ in 0..48 {
+        let decay = (slow + fast) / 2.0;
+        // An infinite section gain gives a product that is not less than one.
+        if feedback * (frames as f64 * decay).exp() * sections(decay) < 1.0 {
+            slow = decay;
+        } else {
+            fast = decay;
+        }
+    }
+    let start = 2.0 / (1.0 - feedback);
+    ((start / TAIL_THRESHOLD).ln() / slow).ceil() as usize
+}
+
+/// Estimates a finite tail budget from the tap layout and a -60 dBFS decay
+/// threshold.
+///
+/// For each [`ReverbMode`], the function finds the slowest decay of the
+/// feedback loop with its nested allpass sections. The budget is not more
+/// than [`MAX_TAIL_SECONDS`]. Fixed-point limit cycles can continue after
+/// this budget. If the stage is disabled or the mix is zero, the function
+/// returns zero.
 pub(crate) fn tail_frames(rate: SampleRate, config: ReverbConfig) -> usize {
     if !config.enabled || config.mix == 0.0 {
         return 0;
@@ -605,97 +654,94 @@ pub(crate) fn tail_frames(rate: SampleRate, config: ReverbConfig) -> usize {
     let diffuse_q14 = Q14::from_f64((config.diffusion * 100.0) as f64 / 100.0);
     let decay_q14 = Q14::from_f64((config.decay * 100.0) as f64 / 105.0);
     let diffuse = diffuse_q14.to_bits() as f64 / 16384.0;
-    let decay = decay_q14.to_bits() as f64 / 16384.0;
-    let threshold = 1e-3_f64;
-    let comb_frames = |delay: usize, gain: f64| -> usize {
-        if delay == 0 || gain < threshold {
-            0
-        } else {
-            let turns = (threshold.ln() / gain.ln()).floor() as usize + 1;
-            turns * delay
-        }
-    };
-    let allpass_frames = |first: usize, second: usize, gain: f64| -> usize {
-        let delay = t[second] - t[first];
-        let initial = 1.0 - gain * gain;
-        if delay == 0 || gain <= 0.0 || initial < threshold {
-            delay
-        } else {
-            let turns = 1 + ((threshold / initial).ln() / gain.ln()).floor().max(0.0) as usize + 1;
-            turns * delay
-        }
-    };
+    let feedback = decay_q14.to_bits() as f64 / 16384.0;
+    let span = |first: usize, second: usize| t[second] - t[first];
+    // The delay that one damping filter adds at low frequencies.
+    let damping =
+        (rate.hz() as f64 / (std::f64::consts::TAU * config.brightness_hz as f64)).ceil() as usize;
     let filter_margin = (rate.hz() as f64 * 0.05).ceil() as usize;
-    match config.mode {
-        ReverbMode::Binaural => (t[54] - t[40] + t[10] + layout.binaural_offset) + filter_margin,
+    let tail = match config.mode {
+        ReverbMode::Binaural => span(40, 54) + t[10] + layout.binaural_offset,
         ReverbMode::Echo => {
             let echo: Fixed<0> = Fixed::<0>::from_bits(t[39] as i32).mul(diffuse_q14);
-            comb_frames(echo.to_bits() as usize, decay) + t[32] + filter_margin
+            let echo = echo.to_bits() as usize;
+            let turns = if echo == 0 || feedback == 0.0 {
+                0
+            } else {
+                loop_frames(echo, feedback, |_| 1.0)
+            };
+            turns + t[32]
         }
         ReverbMode::Schroeder => {
-            let combs = [
-                comb_frames(t[12] - t[0], 0.9),
-                comb_frames(t[22] - t[13], 0.89),
-                comb_frames(t[28] - t[23], 0.87),
-                comb_frames(t[34] - t[29], 0.86),
-            ]
-            .into_iter()
-            .max()
-            .unwrap_or(0);
-            let allpasses = allpass_frames(40, 43, decay) + allpass_frames(44, 45, decay);
-            combs + allpasses + filter_margin
+            let combs = [(0, 12, 0.9), (13, 22, 0.89), (23, 28, 0.87), (29, 34, 0.86)]
+                .map(|(first, second, gain)| loop_frames(span(first, second), gain, |_| 1.0))
+                .into_iter()
+                .max()
+                .unwrap_or(0);
+            let allpasses = [(40, 43), (44, 45)]
+                .map(|(first, second)| loop_frames(span(first, second), feedback, |_| 1.0))
+                .into_iter()
+                .sum::<usize>();
+            combs + allpasses
         }
         ReverbMode::SmallRoom => {
-            let half = (t[35] - t[0]).max(t[66] - t[40]);
-            let comb = comb_frames(half, decay) + half;
-            let allpasses = [
-                allpass_frames(1, 15, 0.3),
-                allpass_frames(2, 7, 0.7),
-                allpass_frames(8, 14, 0.5),
-                allpass_frames(18, 24, 0.5),
-                allpass_frames(41, 50, 0.3),
-                allpass_frames(42, 46, 0.6),
-                allpass_frames(53, 57, 0.5),
-            ]
-            .into_iter()
-            .max()
-            .unwrap_or(0);
-            comb + allpasses + filter_margin
+            let outer = t[35] + span(40, 66);
+            let frames = outer - span(1, 15) - span(18, 24) - span(41, 50) - span(53, 57);
+            let turns = loop_frames(frames + 2 * damping, feedback * feedback, |decay| {
+                let gain = |first, second, coefficient| {
+                    allpass_gain(span(first, second), coefficient, 1.0, decay)
+                };
+                let left = span(1, 15) - span(2, 7) - span(8, 14);
+                let right = span(41, 50) - span(42, 46);
+                allpass_gain(left, 0.3, gain(2, 7, 0.7) * gain(8, 14, 0.5), decay)
+                    * gain(18, 24, 0.5)
+                    * allpass_gain(right, 0.3, gain(42, 46, 0.6), decay)
+                    * gain(53, 57, 0.5)
+            });
+            turns + outer
         }
         ReverbMode::MediumHall => {
-            let outer = (t[35] - t[0]) + (t[66] - t[40]);
-            let comb = comb_frames(outer, decay) + outer;
-            let allpasses = [
-                allpass_frames(3, 15, 0.4 * diffuse),
-                allpass_frames(4, 7, 0.9 * diffuse),
-                allpass_frames(8, 14, 0.6 * diffuse),
-                allpass_frames(18, 24, 0.6 * diffuse),
-                allpass_frames(41, 50, 0.5 * diffuse),
-                allpass_frames(42, 46, 0.8 * diffuse),
-            ]
-            .into_iter()
-            .max()
-            .unwrap_or(0);
-            comb + allpasses + filter_margin
+            let outer = t[35] + span(40, 66);
+            let frames = outer - span(3, 15) - span(18, 24) - span(41, 50);
+            let turns = loop_frames(frames + damping, feedback, |decay| {
+                let gain = |first, second, coefficient| {
+                    allpass_gain(span(first, second), coefficient * diffuse, 1.0, decay)
+                };
+                let left = span(3, 15) - span(4, 7) - span(8, 14);
+                let right = span(41, 50) - span(42, 46);
+                allpass_gain(
+                    left,
+                    0.4 * diffuse,
+                    gain(4, 7, 0.9) * gain(8, 14, 0.6),
+                    decay,
+                ) * gain(18, 24, 0.6)
+                    * allpass_gain(right, 0.5 * diffuse, gain(42, 46, 0.8), decay)
+            });
+            turns + outer
         }
         ReverbMode::LargeHall => {
-            let outer = (t[38] - t[1]) + (t[64] - t[40]);
-            let comb = comb_frames(outer, decay) + outer;
-            let allpasses = [
-                allpass_frames(3, 5, 0.6 * diffuse),
-                allpass_frames(6, 9, 0.6 * diffuse),
-                allpass_frames(19, 30, 0.95 * diffuse),
-                allpass_frames(20, 27, 0.5 * diffuse),
-                allpass_frames(41, 63, 0.95 * diffuse),
-                allpass_frames(42, 58, 0.5 * diffuse),
-                allpass_frames(59, 62, 0.5 * diffuse),
-            ]
-            .into_iter()
-            .max()
-            .unwrap_or(0);
-            comb + allpasses + filter_margin
+            let outer = span(1, 38) + span(40, 64);
+            let frames = outer - span(3, 5) - span(6, 9) - span(19, 30) - span(41, 63);
+            let turns = loop_frames(frames + damping, feedback, |decay| {
+                let gain = |first, second, coefficient| {
+                    allpass_gain(span(first, second), coefficient * diffuse, 1.0, decay)
+                };
+                let left = span(19, 30) - span(20, 27);
+                let right = span(41, 63) - span(42, 58) - span(59, 62);
+                gain(3, 5, 0.6)
+                    * gain(6, 9, 0.6)
+                    * allpass_gain(left, 0.95 * diffuse, gain(20, 27, 0.5), decay)
+                    * allpass_gain(
+                        right,
+                        0.95 * diffuse,
+                        gain(42, 58, 0.5) * gain(59, 62, 0.5),
+                        decay,
+                    )
+            });
+            turns + outer
         }
-    }
+    };
+    (tail + filter_margin).min(rate.as_u32() as usize * MAX_TAIL_SECONDS)
 }
 
 /// The length in frames of the shared delay ring at both sample rates.
