@@ -40,10 +40,10 @@ this file, rustdoc, code comments, TypeScript comments and commit messages.
 
 - Make the smallest possible change. Do not rename, move or format
   code that is not part of the task.
-- The public API is all items that `src/lib.rs` exports, `src/wasm.rs`
-  and `src/index.ts`. Do not add, change or remove public items if the
-  task does not tell you to. Keep the Rust, Wasm and TypeScript APIs
-  equivalent.
+- The public API is all items that `src/lib.rs` exports, `src/wasm.rs`,
+  `src/index.ts`, `src/browser.ts`, `src/node.ts` and `src/shared.ts`.
+  Do not add, change or remove public items if the task does not tell
+  you to. Keep the Rust, Wasm and TypeScript APIs equivalent.
 - Keep the crate lints in `src/lib.rs`: `#![forbid(unsafe_code)]`,
   `#![deny(missing_docs)]`, `#![deny(rustdoc::broken_intra_doc_links)]`
   and `#![warn(unreachable_pub)]`. Each public item must have rustdoc
@@ -85,7 +85,8 @@ this file, rustdoc, code comments, TypeScript comments and commit messages.
 - `src/numeric.rs`, `src/numeric/`: the fixed-point functions, the
   random number generator and the lookup tables.
 - `src/wasm.rs`: the wasm-bindgen and tsify bindings (`wasm` feature).
-- `src/index.ts`: the `loadTunelet` entry point. See also `package.json`
+- `src/index.ts`, `src/browser.ts`, `src/node.ts`, `src/shared.ts`: the
+  `loadTunelet` entries and `TuneletAudioViews`. See also `package.json`
   and `tsconfig.json`.
 
 ## Build and verify
@@ -116,15 +117,29 @@ Remove-Item Env:RUSTDOCFLAGS
 
 In `cmd.exe` on Windows, use `set "RUSTDOCFLAGS=-D warnings"` before the doc commands and `set "RUSTDOCFLAGS="` after them.
 
+If you change TypeScript, JSON, YAML or Markdown files, also check the
+lints and the format:
+
+```sh
+npm ci
+npm run lint
+npm run format:check
+```
+
 If you change the Wasm or TypeScript code, also run these commands.
 `npm run check:wasm` runs Clippy and rustdoc in release mode for
-`wasm32-unknown-unknown`. `npm run build` compiles `src/wasm.rs` and
-`src/index.ts`. `npm run verify:pack` runs `npm run build` one time and
-checks the `tunelet` and `@bytelandtechnology/tunelet` archives:
+`wasm32-unknown-unknown`. `npm run build` compiles `src/wasm.rs`,
+`src/index.ts`, `src/browser.ts`, `src/node.ts` and `src/shared.ts`.
+`npm run verify:pack` runs `npm run build` one time and checks the
+`tunelet` and `@bytelandtechnology/tunelet` archives. Run
+`npm run build:wasm` before `npm run typecheck` so `pkg/tunelet.d.ts`
+exists:
 
 ```sh
 npm ci
 npm run check:wasm
+npm run build:wasm
+npm run typecheck
 npm run verify:pack
 ```
 
@@ -133,10 +148,10 @@ npm run verify:pack
 `npm run build:ts` before `npm run verify:pack -- --ignore-scripts`.
 
 - `.github/workflows/ci.yml` runs on each pull request and each push to `main`.
-  `build-wasm` checks the format, Clippy, rustdoc, the crate archive and
-  `check:wasm` on `ubuntu-latest`, then builds and uploads `pkg/`. `check-os`
-  runs on `ubuntu-latest`, `macos-latest` and `windows-latest` with isolated
-  failures (`fail-fast: false`). Each runner builds `libtunelet.so`,
+  `build-wasm` checks the format, Clippy, rustdoc, the crate archive, Biome,
+  `check:wasm` and `typecheck` on `ubuntu-latest`, then uploads `pkg/`.
+  `check-os` runs on `ubuntu-latest`, `macos-latest` and `windows-latest` with
+  isolated failures (`fail-fast: false`). Each runner builds `libtunelet.so`,
   `libtunelet.dylib` or `tunelet.dll`, compiles TypeScript and runs
   `npm run verify:pack -- --ignore-scripts`. `msrv` checks `rust-version` from
   `Cargo.toml` on `ubuntu-latest`. `verify` reports the combined status for
@@ -178,6 +193,9 @@ npm run verify:pack
   to make it look better.
 - Do not change fixed-point calculations to floating-point calculations.
 - Do not edit the generated files in `pkg/` or `dist/`.
+- Do not change `release-please` in `.github/workflows/release.yml` to a
+  GitHub App token. Keep `GITHUB_TOKEN` with write access to `contents`,
+  `issues` and `pull-requests`.
 
 ## Work method
 
