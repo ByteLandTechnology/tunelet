@@ -673,9 +673,7 @@ impl MidiKeybed {
 }
 
 /// Checks the four fixed semitone offsets of harmony.
-pub(crate) fn validate_chromatic_intervals(
-    chromatic_intervals: [i8; HARMONY_VOICES],
-) -> Result<(), Error> {
+fn validate_chromatic_intervals(chromatic_intervals: [i8; HARMONY_VOICES]) -> Result<(), Error> {
     for interval in chromatic_intervals {
         let field = "resynthesis.harmony.chromatic_intervals";
         check_count(field, i64::from(interval), -24, 24)?;
@@ -684,9 +682,7 @@ pub(crate) fn validate_chromatic_intervals(
 }
 
 /// Checks the four offsets in scale steps of harmony.
-pub(crate) fn validate_diatonic_intervals(
-    diatonic_intervals: [i8; HARMONY_VOICES],
-) -> Result<(), Error> {
+fn validate_diatonic_intervals(diatonic_intervals: [i8; HARMONY_VOICES]) -> Result<(), Error> {
     for interval in diatonic_intervals {
         let field = "resynthesis.harmony.diatonic_intervals";
         check_count(field, i64::from(interval), -14, 14)?;
