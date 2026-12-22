@@ -4,14 +4,16 @@ use crate::effects::alien::{self, Alien};
 use crate::effects::punch::Punch;
 use crate::effects::reverb::{self, Reverb};
 use crate::effects::warm::Warm;
-use crate::events::{ValidatedEvent, ValidatedEvents};
+use crate::events::{
+    EventCursor, PackedMidiRecord, ValidatedEvent, ValidatedEvents, ValidatedPackedMidi,
+};
 use crate::numeric::rng::RandomStream;
 use crate::numeric::NumericContext;
 use crate::resample::Resampler;
 use crate::resynthesis::{self, Resynthesis};
 use crate::{
-    ControlActivity, ControlEvent, Error, ParameterControl, PrepareConfig, ProcessorConfig,
-    SampleRate, TimedEvent,
+    ControlActivity, ControlEvent, Error, PackedMidiEvent, ParameterControl, PrepareConfig,
+    ProcessorConfig, SampleRate, TimedEvent,
 };
 
 /// Selects the output channel layout for the downmix and the peak meters.
@@ -311,6 +313,108 @@ impl Processor {
         events: &[TimedEvent],
     ) -> Result<(), Error> {
         self.process_into(audio.len(), events, audio)
+    }
+
+    /// Processes mono PCM into `[left, right]` stereo frames with packed
+    /// three-byte MIDI controls.
+    ///
+    /// Each entry in `midi` pairs a zero-based frame `offset` with `bus` and
+    /// three MIDI bytes. `bus` is `0` for [`ControlEvent::Midi`] or `1` for
+    /// [`ControlEvent::CorrectionMidi`]. [`crate::MidiEvent::from_bytes`]
+    /// decodes `bytes`. If `MidiEvent::from_bytes` returns `Ok(None)`, the
+    /// processor ignores that message after the offset checks succeed.
+    ///
+    /// The buffer lengths, the block limit, the offset order, empty blocks and
+    /// drain cancellation obey the same rules as [`process`](Self::process).
+    /// This method does not allocate memory.
+    ///
+    /// # Errors
+    ///
+    /// The call checks [`Error::BufferLength`] first and
+    /// [`Error::BlockTooLarge`] second. Then it checks [`Error::InvalidEvent`]
+    /// for the first event with an invalid offset, an unknown bus or invalid
+    /// MIDI bytes. All checks finish before the state or the output changes.
+    pub fn process_with_midi(
+        &mut self,
+        input: &[i16],
+        output: &mut [[i16; 2]],
+        midi: &[PackedMidiEvent],
+    ) -> Result<(), Error> {
+        Error::check_length(input.len(), output.len())?;
+        self.process_midi_into(input.len(), midi, (input, output))
+    }
+
+    /// Processes mono PCM into separate left and right slices with packed
+    /// three-byte MIDI controls.
+    ///
+    /// The three slices must have equal frame counts. The decode of MIDI, the
+    /// offset order, empty blocks and drain cancellation are the same as for
+    /// [`process_with_midi`](Self::process_with_midi). If the call succeeds, it
+    /// writes all output samples. This method does not allocate memory.
+    ///
+    /// # Errors
+    ///
+    /// The call checks [`Error::BufferLength`] for the left channel, then for
+    /// the right channel. Next, it checks [`Error::BlockTooLarge`], then
+    /// [`Error::InvalidEvent`]. If an error occurs, the two output buffers and
+    /// all processor state do not change.
+    pub fn process_planar_with_midi(
+        &mut self,
+        input: &[i16],
+        left: &mut [i16],
+        right: &mut [i16],
+        midi: &[PackedMidiEvent],
+    ) -> Result<(), Error> {
+        Error::check_length(input.len(), left.len())?;
+        Error::check_length(input.len(), right.len())?;
+        self.process_midi_into(input.len(), midi, (input, left, right))
+    }
+
+    /// Replaces mono PCM with the stereo downmix and applies packed three-byte
+    /// MIDI controls.
+    ///
+    /// The in-place read order, the downmix and the peak measurements are the
+    /// same as for [`process_mono_in_place`](Self::process_mono_in_place). The
+    /// decode of MIDI, the offset rules and drain cancellation are the same as
+    /// for [`process_with_midi`](Self::process_with_midi). This method does not
+    /// allocate memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::BlockTooLarge`] for a slice that is too large. Returns
+    /// [`Error::InvalidEvent`] for the first event with an invalid offset, an
+    /// unknown bus or invalid MIDI bytes. All checks finish before the audio
+    /// slice or the processor state changes.
+    pub fn process_mono_in_place_with_midi(
+        &mut self,
+        audio: &mut [i16],
+        midi: &[PackedMidiEvent],
+    ) -> Result<(), Error> {
+        self.process_midi_into(audio.len(), midi, audio)
+    }
+
+    /// Processes planar stereo audio for Wasm `(offset, packedMessage)` word
+    /// pairs.
+    #[cfg(all(feature = "wasm", target_arch = "wasm32"))]
+    pub(crate) fn process_planar_midi_words(
+        &mut self,
+        input: &[i16],
+        left: &mut [i16],
+        right: &mut [i16],
+        midi: ValidatedPackedMidi<'_, [u32; 2]>,
+    ) {
+        self.process_validated(input.len(), midi, (input, left, right));
+    }
+
+    /// Processes in-place mono audio for Wasm `(offset, packedMessage)` word
+    /// pairs.
+    #[cfg(all(feature = "wasm", target_arch = "wasm32"))]
+    pub(crate) fn process_mono_midi_words(
+        &mut self,
+        audio: &mut [i16],
+        midi: ValidatedPackedMidi<'_, [u32; 2]>,
+    ) {
+        self.process_validated(audio.len(), midi, audio);
     }
 
     /// Starts a tail with the current [`tail_frames`](Self::tail_frames)
@@ -1070,9 +1174,21 @@ impl Processor {
         &mut self,
         frames: usize,
         events: &[TimedEvent],
-        mut block: B,
+        block: B,
     ) -> Result<(), Error> {
-        let mut events = self.validate(frames, events)?;
+        let events = self.validate(frames, events)?;
+        self.process_validated(frames, events, block);
+        Ok(())
+    }
+
+    /// Applies validated events at each offset and renders each frame at the
+    /// host rate or through the resampler.
+    fn process_validated<E: EventCursor, B: BlockBuffer>(
+        &mut self,
+        frames: usize,
+        mut events: E,
+        mut block: B,
+    ) {
         self.drain_remaining = None;
         if self.resampler.is_none() {
             for index in 0..frames {
@@ -1082,7 +1198,7 @@ impl Processor {
                 let frame = self.next(block.sample(index), B::LAYOUT);
                 block.write(index, frame);
             }
-            return Ok(());
+            return;
         }
         let mut cursor = 0;
         while cursor < frames {
@@ -1096,6 +1212,19 @@ impl Processor {
             });
             cursor = end;
         }
+    }
+
+    /// Checks the block and packed MIDI controls, applies MIDI events at each
+    /// offset and renders each frame.
+    fn process_midi_into<T: PackedMidiRecord, B: BlockBuffer>(
+        &mut self,
+        frames: usize,
+        midi: &[T],
+        block: B,
+    ) -> Result<(), Error> {
+        self.check_block(frames)?;
+        let midi = ValidatedPackedMidi::new(midi, frames)?;
+        self.process_validated(frames, midi, block);
         Ok(())
     }
 
