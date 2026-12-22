@@ -102,19 +102,19 @@
   <circle cx="321" cy="110" r="3.5" fill="var(--dry)"/>
   <circle cx="667" cy="110" r="3.5" fill="var(--dry)"/>
   <path class="dry" d="M321,110 V214 H667 V114" marker-end="url(#dryarrow)"/>
-  <text class="drytext" x="494" y="232"><tspan class="code">dry_mix</tspan>: dry path after Warm, 1,593 frames of delay (default 0)</text>
+  <text class="drytext" x="494" y="232"><tspan class="code">dry_mix</tspan>: dry path after Warm, 1,593 or 50 frames of delay (default 0)</text>
 
   <!-- Global dry path -->
   <circle cx="122" cy="110" r="3.5" fill="var(--dry)"/>
   <circle cx="998" cy="258" r="3.5" fill="var(--dry)"/>
   <path class="dry" d="M122,110 V258 H1090 V140" marker-end="url(#dryarrow)"/>
   <path class="dry" d="M998,258 V140" marker-end="url(#dryarrow)"/>
-  <text class="drytext" x="606" y="276"><tspan class="code">mix</tspan> and <tspan class="code">bypass</tspan>: raw dry path before Punch, 1,593 frames of delay</text>
+  <text class="drytext" x="606" y="276"><tspan class="code">mix</tspan> and <tspan class="code">bypass</tspan>: raw dry path before Punch, 1,593 or 50 frames of delay</text>
 
   <!-- Legend -->
   <rect class="node" x="10" y="304" width="26" height="16" rx="4"/>
   <text class="note" x="44" y="317">enabled by default</text>
   <rect class="node off" x="170" y="304" width="26" height="16" rx="4"/>
   <text class="note" x="204" y="317">disabled by default</text>
-  <text class="note" x="1250" y="317" text-anchor="end">Nominal latency: 1,593 frames at 44.1 kHz and 48 kHz</text>
+  <text class="note" x="1250" y="317" text-anchor="end">Nominal latency at 44.1 kHz and 48 kHz: 1,593 frames, or 50 in LowLatency</text>
 </svg>

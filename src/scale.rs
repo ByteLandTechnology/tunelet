@@ -66,19 +66,52 @@ impl PitchClass {
 
 /// A scale for [`NoteMask::from_key_scale`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 #[cfg_attr(
     all(feature = "wasm", target_arch = "wasm32"),
     derive(serde::Serialize, serde::Deserialize, tsify::Tsify),
     serde(rename_all = "camelCase")
 )]
 pub enum CorrectionScale {
-    /// The major scale.
+    /// The major scale: semitone offsets 0, 2, 4, 5, 7, 9, 11.
     Major,
-    /// The natural minor scale.
+    /// The natural minor scale: semitone offsets 0, 2, 3, 5, 7, 8, 10.
     Minor,
-    /// The chromatic scale with all notes.
+    /// The harmonic minor scale: semitone offsets 0, 2, 3, 5, 7, 8, 11.
+    HarmonicMinor,
+    /// The melodic minor scale: semitone offsets 0, 2, 3, 5, 7, 9, 11.
+    MelodicMinor,
+    /// The Dorian mode: semitone offsets 0, 2, 3, 5, 7, 9, 10.
+    Dorian,
+    /// The Mixolydian mode: semitone offsets 0, 2, 4, 5, 7, 9, 10.
+    Mixolydian,
+    /// The major pentatonic scale: semitone offsets 0, 2, 4, 7, 9.
+    MajorPentatonic,
+    /// The minor pentatonic scale: semitone offsets 0, 3, 5, 7, 10.
+    MinorPentatonic,
+    /// The hexatonic blues scale: semitone offsets 0, 3, 5, 6, 7, 10.
+    Blues,
+    /// The chromatic scale with all twelve notes: semitone offsets 0..=11.
     #[default]
     Chromatic,
+}
+
+/// How [`crate::ControlEvent::CorrectionMidi`] keeps or releases notes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+#[cfg_attr(
+    all(feature = "wasm", target_arch = "wasm32"),
+    derive(serde::Serialize, serde::Deserialize, tsify::Tsify),
+    serde(rename_all = "camelCase")
+)]
+pub enum CorrectionMidiMode {
+    /// Held MIDI keys replace the configured scale until all keys in 0..=127
+    /// release. This is the default.
+    #[default]
+    Momentary,
+    /// A MIDI chord stays active after its keys release until All Notes Off, a
+    /// reset or a scale change.
+    Latch,
 }
 
 /// The permitted correction pitch classes, in the order C, C♯, D, D♯, E, F,
@@ -119,25 +152,64 @@ impl NoteMask {
 
     /// Returns the pitch classes of `scale`, with `key` as the tonic.
     ///
-    /// Major uses the semitone offsets 0, 2, 4, 5, 7, 9, 11. Natural minor
-    /// uses 0, 2, 3, 5, 7, 8, 10. Chromatic permits all classes for all keys.
-    /// This function only makes a value. To apply the value, use the
-    /// correction configuration.
+    /// Each [`CorrectionScale`] variant lists its semitone offsets above `key`.
+    /// [`CorrectionScale::Chromatic`] permits all classes for all keys. This
+    /// function only makes a value. To apply the value, use the correction
+    /// configuration.
     pub fn from_key_scale(key: PitchClass, scale: CorrectionScale) -> Self {
-        if scale == CorrectionScale::Chromatic {
-            return Self::CHROMATIC;
-        }
-        let offset = usize::from(key.semitone())
-            + if scale == CorrectionScale::Minor {
-                3
-            } else {
-                0
-            };
-        let major = [
-            true, false, true, false, true, true, false, true, false, true, false, true,
-        ];
-        Self(std::array::from_fn(|i| major[(i + 24 - offset) % 12]))
+        let tones = match scale {
+            CorrectionScale::Chromatic => return Self::CHROMATIC,
+            CorrectionScale::Major => [
+                true, false, true, false, true, true, false, true, false, true, false, true,
+            ],
+            CorrectionScale::Minor => [
+                true, false, true, true, false, true, false, true, true, false, true, false,
+            ],
+            CorrectionScale::HarmonicMinor => [
+                true, false, true, true, false, true, false, true, true, false, false, true,
+            ],
+            CorrectionScale::MelodicMinor => [
+                true, false, true, true, false, true, false, true, false, true, false, true,
+            ],
+            CorrectionScale::Dorian => [
+                true, false, true, true, false, true, false, true, false, true, true, false,
+            ],
+            CorrectionScale::Mixolydian => [
+                true, false, true, false, true, true, false, true, false, true, true, false,
+            ],
+            CorrectionScale::MajorPentatonic => [
+                true, false, true, false, true, false, false, true, false, true, false, false,
+            ],
+            CorrectionScale::MinorPentatonic => [
+                true, false, false, true, false, true, false, true, false, false, true, false,
+            ],
+            CorrectionScale::Blues => [
+                true, false, false, true, false, true, true, true, false, false, true, false,
+            ],
+        };
+        let offset = usize::from(key.semitone());
+        Self(std::array::from_fn(|i| tones[(i + 12 - offset) % 12]))
     }
+}
+
+/// The bits for pitch class C across MIDI notes 0..=127.
+const CLASS_C_NOTES: u128 = (1 << 0)
+    | (1 << 12)
+    | (1 << 24)
+    | (1 << 36)
+    | (1 << 48)
+    | (1 << 60)
+    | (1 << 72)
+    | (1 << 84)
+    | (1 << 96)
+    | (1 << 108)
+    | (1 << 120);
+
+/// Converts a 128-note bitmask into its twelve pitch-class flags.
+fn mask_from_bits(bits: u128) -> NoteMask {
+    NoteMask(std::array::from_fn(|class| {
+        (bits & (CLASS_C_NOTES << class)) != 0
+    }))
 }
 
 /// The prepared correction periods and the arithmetic midpoint boundaries.
@@ -163,7 +235,11 @@ pub(crate) struct CorrectionTable {
     /// again from these periods.
     base_periods: [i32; 12],
     /// The held MIDI keys 0..=127.
-    pub keyboard: [bool; 128],
+    keyboard: u128,
+    /// The latched MIDI keys 0..=127 for [`CorrectionMidiMode::Latch`].
+    latched: u128,
+    /// If `true`, correction MIDI currently replaces the configured notes.
+    midi_active: bool,
 }
 
 impl CorrectionTable {
@@ -175,7 +251,9 @@ impl CorrectionTable {
             midpoints: [0; 13],
             notes: [0; 12],
             base_periods: [0; 12],
-            keyboard: [false; 128],
+            keyboard: 0,
+            latched: 0,
+            midi_active: false,
         };
         result.set_sample_rate(rate);
         result.set_notes(mask);
@@ -226,33 +304,98 @@ impl CorrectionTable {
             self.midpoints[0] = self.midpoints[self.count] / 2;
         }
     }
-    /// Releases keys 0..=127 and loads `notes` again.
-    pub(crate) fn reset(&mut self, notes: NoteMask) {
-        self.keyboard.fill(false);
-        self.set_notes(notes);
+    /// Clears any latched chord and loads the configured `fallback` mask.
+    pub(crate) fn clear_override(&mut self, fallback: NoteMask) {
+        self.latched = 0;
+        self.midi_active = false;
+        self.set_notes(fallback);
     }
-    /// Applies an event whose MIDI ranges were already checked.
+    /// Updates the active table for a new `mode`, and returns `true` if the
+    /// active target table changed.
+    pub(crate) fn apply_mode(&mut self, mode: CorrectionMidiMode, fallback: NoteMask) -> bool {
+        match mode {
+            CorrectionMidiMode::Momentary => {
+                self.latched = 0;
+                if self.keyboard == 0 {
+                    if self.midi_active {
+                        self.midi_active = false;
+                        self.set_notes(fallback);
+                        return true;
+                    }
+                } else {
+                    self.midi_active = true;
+                    self.set_notes(mask_from_bits(self.keyboard));
+                    return true;
+                }
+                false
+            }
+            CorrectionMidiMode::Latch => {
+                if self.keyboard != 0 {
+                    self.latched = self.keyboard;
+                    self.midi_active = true;
+                    self.set_notes(mask_from_bits(self.latched));
+                    return true;
+                }
+                false
+            }
+        }
+    }
+    /// Releases all keys 0..=127 and, if correction MIDI was active, loads
+    /// `fallback` again.
     ///
-    /// If no key in 0..=127 is held, this method loads `notes` again.
-    pub(crate) fn apply_validated_midi(&mut self, event: MidiEvent, notes: NoteMask) {
+    /// If correction MIDI was not active, the prepared target table does not
+    /// load again.
+    pub(crate) fn reset(&mut self, fallback: NoteMask) {
+        self.keyboard = 0;
+        self.latched = 0;
+        if self.midi_active {
+            self.midi_active = false;
+            self.set_notes(fallback);
+        }
+    }
+    /// Applies an event whose MIDI ranges were already checked, and returns
+    /// `true` if the active target table changed.
+    pub(crate) fn apply_validated_midi(
+        &mut self,
+        event: MidiEvent,
+        mode: CorrectionMidiMode,
+        fallback: NoteMask,
+    ) -> bool {
         match event {
-            MidiEvent::NoteOn { note, velocity, .. } => {
-                self.keyboard[usize::from(note)] = velocity != 0
+            MidiEvent::NoteOn { note, velocity, .. } if velocity != 0 => {
+                let bit = 1_u128 << note;
+                let was_empty = self.keyboard == 0;
+                self.keyboard |= bit;
+                self.latched = if was_empty { bit } else { self.latched | bit };
+                self.midi_active = true;
+                let active = match mode {
+                    CorrectionMidiMode::Momentary => self.keyboard,
+                    CorrectionMidiMode::Latch => self.latched,
+                };
+                self.set_notes(mask_from_bits(active));
+                true
             }
-            MidiEvent::NoteOff { note, .. } => self.keyboard[usize::from(note)] = false,
+            MidiEvent::NoteOn { note, .. } | MidiEvent::NoteOff { note, .. } => {
+                self.keyboard &= !(1_u128 << note);
+                if mode == CorrectionMidiMode::Momentary {
+                    if self.keyboard == 0 {
+                        self.midi_active = false;
+                        self.set_notes(fallback);
+                    } else {
+                        self.midi_active = true;
+                        self.set_notes(mask_from_bits(self.keyboard));
+                    }
+                    return true;
+                }
+                false
+            }
             MidiEvent::AllNotesOff => {
-                self.reset(notes);
-                return;
+                self.keyboard = 0;
+                self.latched = 0;
+                self.midi_active = false;
+                self.set_notes(fallback);
+                true
             }
-        }
-        let mut mask = [false; 12];
-        for (i, &held) in self.keyboard.iter().enumerate() {
-            mask[i % 12] |= held;
-        }
-        if mask == [false; 12] {
-            self.set_notes(notes);
-        } else {
-            self.set_notes(NoteMask(mask));
         }
     }
 }
