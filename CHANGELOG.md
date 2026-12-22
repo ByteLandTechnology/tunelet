@@ -1,5 +1,42 @@
 # Changelog
 
+## [0.5.0](https://github.com/ByteLandTechnology/tunelet/compare/v0.4.0...v0.5.0) (2026-12-22)
+
+
+### ⚠ BREAKING CHANGES
+
+* Harmony with formants or stereo gives new samples.
+* **pitch:** The pitch bounds limit detection and give new samples.
+* Multi-voice and live-control changes give new samples.
+* Reset clears all states and drain resets one call later.
+* The TypeScript ControlEvent union has the new patch type. A switch that handles all types must handle it. Rust code needs no change.
+* **midi:** MidiEvent is non_exhaustive and has two new variants.
+* add parallel mix controls and smoothed bypass ([#116](https://github.com/ByteLandTechnology/tunelet/issues/116))
+* **midi:** MidiChannels returns to the last key that is held. A shared note stops when all channels release it. A harmony source change keeps the held MIDI keys.
+* CorrectionScale is non_exhaustive and has seven new variants. A Rust match or a TypeScript switch on it must have a default case.
+
+### Features
+
+* add parallel mix controls and smoothed bypass ([#116](https://github.com/ByteLandTechnology/tunelet/issues/116)) ([9f1006f](https://github.com/ByteLandTechnology/tunelet/commit/9f1006f2671a7ddae1c674f5415e9538a9a4c6bc))
+* add partial configuration patches and patch events ([#122](https://github.com/ByteLandTechnology/tunelet/issues/122)) ([5447fb7](https://github.com/ByteLandTechnology/tunelet/commit/5447fb7e9546f26c1f9ca1cafaf2dfb6604c13a0))
+* add per-voice channel strips and formant banks ([#133](https://github.com/ByteLandTechnology/tunelet/issues/133)) ([949a823](https://github.com/ByteLandTechnology/tunelet/commit/949a823e03e1fcb96e0aac903b634ee8fcb8ffdb))
+* add vocal presets, scales and semitone helpers ([#36](https://github.com/ByteLandTechnology/tunelet/issues/36)) ([af2841f](https://github.com/ByteLandTechnology/tunelet/commit/af2841f33db52afa5eb0441fd6231cff6065ad5d))
+* **midi:** add MIDI keybed, channel map and latch ([#69](https://github.com/ByteLandTechnology/tunelet/issues/69)) ([8354615](https://github.com/ByteLandTechnology/tunelet/commit/835461569fa9655fbfcedcb0c8ef75ea5a80225c))
+* **midi:** add pitch bend and sustain support ([#56](https://github.com/ByteLandTechnology/tunelet/issues/56)) ([658f0b8](https://github.com/ByteLandTechnology/tunelet/commit/658f0b8f4062102dcdf568f0eb94378a884b6e92))
+* **npm:** add conditional Node.js and browser package entries ([#119](https://github.com/ByteLandTechnology/tunelet/issues/119)) ([0c001c7](https://github.com/ByteLandTechnology/tunelet/commit/0c001c7c607e8484dbe17d95cc57420514f96c9a))
+* **pitch:** enforce vocal range presets and period holdoff ([#124](https://github.com/ByteLandTechnology/tunelet/issues/124)) ([b9b7c6d](https://github.com/ByteLandTechnology/tunelet/commit/b9b7c6db76126fe1bd0706802e243e592a2bef3b))
+* **processor:** support 8 kHz to 192 kHz with a polyphase resampler ([#53](https://github.com/ByteLandTechnology/tunelet/issues/53)) ([9b2d350](https://github.com/ByteLandTechnology/tunelet/commit/9b2d350d32b3db7459428528d4d5c68002aed9d8))
+* **resynthesis:** add causal low-latency formant mode ([#114](https://github.com/ByteLandTechnology/tunelet/issues/114)) ([8596777](https://github.com/ByteLandTechnology/tunelet/commit/85967774ae65de3c22fce488acdc105e1f823bd5))
+* **resynthesis:** split vibrato from the mean pitch contour ([#57](https://github.com/ByteLandTechnology/tunelet/issues/57)) ([3b6af80](https://github.com/ByteLandTechnology/tunelet/commit/3b6af800c25df77b854126f63f83659884df6ab5))
+* **wasm:** add packed binary MIDI methods and buffers ([#109](https://github.com/ByteLandTechnology/tunelet/issues/109)) ([f937cb0](https://github.com/ByteLandTechnology/tunelet/commit/f937cb03400b0ad08be8196aeaa0160be15d11fd))
+
+
+### Bug Fixes
+
+* calibrate drain budgets and processor resets ([#75](https://github.com/ByteLandTechnology/tunelet/issues/75)) ([e21210f](https://github.com/ByteLandTechnology/tunelet/commit/e21210fcd0256c77322d698d6aef1a6c62c6312d))
+* crossfade voice cursors and ramp live stage changes ([#74](https://github.com/ByteLandTechnology/tunelet/issues/74)) ([f49e889](https://github.com/ByteLandTechnology/tunelet/commit/f49e889010447efa1538cd9f8100ee83579ed627))
+* **wasm:** format JS error paths and guard Tunelet lifecycle ([#63](https://github.com/ByteLandTechnology/tunelet/issues/63)) ([3d24b9d](https://github.com/ByteLandTechnology/tunelet/commit/3d24b9d535498d437a534b9ac56df8b83b9d89cd))
+
 ## [0.4.0](https://github.com/ByteLandTechnology/tunelet/compare/v0.3.4...v0.4.0) (2026-11-27)
 
 
