@@ -982,8 +982,8 @@ pub(crate) struct HarmonyState {
     /// The last usable Q14 ratio of the input period to the smoothed target
     /// period for each voice.
     current_ratio: [Q14; HARMONY_VOICES],
-    /// The Q12 attack and release envelope. A MIDI release or a reset does
-    /// not clear it.
+    /// The Q12 attack and release envelope. A MIDI release does not clear it,
+    /// and a reset sets it to zero.
     smoothed_gain: [Q12; HARMONY_VOICES],
     /// The last active Q6 target. It is kept while the gain of a released
     /// voice decreases to zero.
@@ -1146,6 +1146,24 @@ impl HarmonyState {
         self.bend_ratio = self.keybed.bend.map(|value| bend_ratio(value, semitones));
         self.latest_bend_ratio = bend_ratio(self.keybed.latest_bend, semitones);
     }
+    /// Clears the voice envelopes, ratios, periods, MIDI state and scale search
+    /// state, then prepares the configured chord again.
+    pub(crate) fn reset(&mut self) {
+        self.midi_note.fill(0);
+        self.midi_gain.fill(Q12::ZERO);
+        self.midi_order.fill(0);
+        self.midi_channel = std::array::from_fn(|voice| voice);
+        self.current_ratio.fill(Q14::ONE);
+        self.smoothed_gain.fill(Q12::ZERO);
+        self.period_output.fill(Q6::ZERO);
+        self.target_period.fill(Q6::ZERO);
+        self.chord_gain.fill(Q12::from_bits(-16_384));
+        self.current_idx.fill(39);
+        self.scale_target.fill(Q6::ZERO);
+        self.scale_note.fill(0);
+        self.release_all_notes();
+        self.setup_chord();
+    }
     /// Releases all MIDI notes and clears the keybed.
     ///
     /// The function clears these items:
@@ -1162,7 +1180,7 @@ impl HarmonyState {
     /// chord again from the released notes. Thus the chord voices decay
     /// with the gain release. The other chord sources keep their chord
     /// preparation.
-    pub(crate) fn reset(&mut self) {
+    fn release_all_notes(&mut self) {
         self.keybed.clear();
         self.bend_ratio.fill(Q14::ONE);
         self.latest_bend_ratio = Q14::ONE;
@@ -1451,12 +1469,13 @@ impl HarmonyState {
     /// assignment, after each Note Off on a channel that the MIDI source uses,
     /// after a pedal release that changes a voice and after a Pitch Bend that
     /// the source uses. If sustain holds the note of a Note Off, the voices do
-    /// not change and the function returns `false`. All Notes Off calls `reset`
-    /// and returns `false`. The gain releases occur at the next control steps.
+    /// not change and the function returns `false`. All Notes Off releases all
+    /// MIDI notes and returns `false`. The gain releases occur at the next
+    /// control steps.
     pub(crate) fn apply_validated_midi(&mut self, event: MidiEvent) -> bool {
         let (channel, note, velocity) = match event {
             MidiEvent::AllNotesOff => {
-                self.reset();
+                self.release_all_notes();
                 return false;
             }
             MidiEvent::PitchBend { channel, value } => {
