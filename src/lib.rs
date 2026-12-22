@@ -69,10 +69,9 @@
 //!
 //! [`Processor::feedback`] gives the pitch, the correction ratio, the
 //! accumulated output peak and the frame count.
-//! [`Processor::take_feedback`] also clears the peak window. The pitch
-//! reporting bounds change only the reports. They do not change the detection
-//! or the audio signal. [`Processor::latency_frames`] gives the nominal
-//! delay in host frames, which the dry path also uses. At 44.1 kHz and 48 kHz,
+//! [`Processor::take_feedback`] also clears the peak window. The active vocal
+//! range limits acquisition, tracking and pitch reports.
+//! [`Processor::latency_frames`] gives the nominal delay in host frames, which the dry path also uses. At 44.1 kHz and 48 kHz,
 //! the delay is 1,593 frames in [`LatencyMode::Standard`] or 50 frames in
 //! [`LatencyMode::LowLatency`]. Voice delays, pitch changes and effects have
 //! their own timing.
@@ -169,7 +168,7 @@ pub use harmony::{
     Inversion, MidiChannelMap, HARMONY_VOICES,
 };
 pub use midi::MidiEvent;
-pub use pitch::{PitchConfig, PitchConfigPatch};
+pub use pitch::{PitchConfig, PitchConfigPatch, VocalRange};
 pub use processor::{Feedback, Processor, Telemetry};
 pub use resynthesis::{
     CorrectionConfig, CorrectionConfigPatch, LatencyMode, MultiVoiceMode, ResynthesisConfig,

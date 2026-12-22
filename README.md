@@ -209,6 +209,15 @@ dry signal. `resynthesis.dry_mix` sets the dry fraction after Warm. `mix` and
 other than 44.1 kHz and 48 kHz, `bypass` keeps the rate conversion. Thus, the
 bypassed output is not bit-exact at those rates.
 
+`resynthesis.pitch.vocal_range` selects `Custom`, `Soprano` (240 to 1,100 Hz),
+`AltoTenor` (120 to 600 Hz) or `BaritoneBass` (45 to 360 Hz). The default is
+`Custom`, which uses `min_frequency_hz` to `max_frequency_hz` (40 to 1,100 Hz
+by default). A small fixed-point period tolerance keeps boundary pitches voiced,
+so a reported frequency can be slightly outside the nominal hertz bounds.
+Pitches outside the active period limits do not acquire or track. If there is no
+tracked pitch for 20 ms, the fallback period becomes zero. Then the lead ratio
+returns to 1 and the harmony voices release toward zero.
+
 ### Harmony sources
 
 Set `resynthesis.mode` to `Harmony`. Then select the source of the voices
@@ -659,7 +668,8 @@ and show enums as string literals. To change the configuration, do these steps:
 If a required field is absent or a value is not valid, the call throws a
 JavaScript `Error`. If an optional field is absent or `undefined`, it gets its
 default. `mix`, `punch.mix`, `warm.mix` and `alien.mix` default to 1, and
-`bypass` defaults to `false`. `resynthesis.latencyMode` defaults to `"standard"`.
+`bypass` defaults to `false`. `resynthesis.latencyMode` defaults to `"standard"`,
+and `resynthesis.pitch.vocalRange` defaults to `"custom"`.
 `resynthesis.correction.humanize`,
 `resynthesis.correction.flexTune` and
 `resynthesis.correction.vibratoPreserve` default to 0, and
@@ -770,8 +780,8 @@ which are also the cases where `voiced` is `false`:
 
 - The kept pitch estimate is unvoiced. This includes the time before the
   first detection and after a reset or a drain completion.
-- The estimated frequency is outside the inclusive reporting bounds
-  `resynthesis.pitch.minFrequencyHz` and `resynthesis.pitch.maxFrequencyHz`.
+- The estimated period is outside the active `resynthesis.pitch.vocalRange`
+  preset or the custom `minFrequencyHz` and `maxFrequencyHz` bounds.
 
 `formantEnvelope(maxFrequencyHz, input, output)` fills two `Float32Array`
 buffers of equal length and returns `false` if no envelope is available.

@@ -451,7 +451,7 @@ impl CorrectionConfigPatch {
     tsify(large_number_types_as_bigints)
 )]
 pub struct ResynthesisConfig {
-    /// The acquisition sensitivity and the reporting bounds. The
+    /// The vocal range, acquisition sensitivity and frequency bounds. The
     /// default is [`PitchConfig::default`].
     pub pitch: PitchConfig,
     /// The target notes and the retune time. The default is enabled
@@ -1046,8 +1046,8 @@ pub(crate) struct Resynthesis {
     /// The Q6 periods of the rendered choir lead. The lead voice stores its
     /// resampled output period here to align the secondary voices.
     lead_periods: Box<[Q6; HISTORY]>,
-    /// The last usable Q6 tracker periods. The code keeps them through
-    /// unvoiced gaps.
+    /// The last usable Q6 tracker periods. Each period stays for 20 ms across
+    /// short unvoiced gaps, then becomes zero.
     previous_periods: Box<[Q6; HISTORY]>,
     /// The Q14 ratios of the correction only, aligned to each recorded input
     /// frame.
@@ -1520,8 +1520,22 @@ impl Resynthesis {
             HARMONY_VOICES + 1
         };
         self.config = config;
-        if old.pitch.threshold != config.pitch.threshold {
-            self.pitch.set_config(config.pitch);
+        if old.pitch.vocal_range != config.pitch.vocal_range
+            || old.pitch.min_frequency_hz != config.pitch.min_frequency_hz
+            || old.pitch.max_frequency_hz != config.pitch.max_frequency_hz
+        {
+            if self.pitch.set_config(config.pitch) {
+                if self.vibrato_enabled {
+                    self.period_filter.reset();
+                    self.secular_correction = 1 << 24;
+                    self.vibrato_ratio = 1 << 24;
+                }
+                self.correction = Q14::ONE;
+                self.scale_initialized = false;
+                self.dwell = Q14::ZERO;
+            }
+        } else if old.pitch.threshold != config.pitch.threshold {
+            self.pitch.set_threshold(config.pitch.threshold);
         }
         if old.formant != config.formant {
             self.formant.set_config(config.formant);
@@ -1954,20 +1968,25 @@ impl Resynthesis {
             }
     }
     /// Converts the latest period to samples and hertz and applies the
-    /// current report limits.
+    /// active vocal range limits.
     ///
     /// The analysis does not advance, and the correction does not change.
     pub(crate) fn estimate(&self) -> PitchEstimate {
-        let period = (self.periods[self.write].to_bits() as f64 / 64.0) as f32;
-        self.config.pitch.report(PitchEstimate {
-            period_samples: period,
-            frequency_hz: if period > 0.0 {
-                self.rate.hz() / period
-            } else {
-                0.0
+        let raw_period = self.periods[self.write];
+        let period = (raw_period.to_bits() as f64 / 64.0) as f32;
+        self.config.pitch.report(
+            self.rate,
+            raw_period,
+            PitchEstimate {
+                period_samples: period,
+                frequency_hz: if period > 0.0 {
+                    self.rate.hz() / period
+                } else {
+                    0.0
+                },
+                voiced: period > 0.0,
             },
-            voiced: period > 0.0,
-        })
+        )
     }
     /// Returns the current Q14 correction factor as f32. The result does not
     /// include other ratios.
@@ -2013,9 +2032,18 @@ impl Resynthesis {
         gains[0] = 1.0;
         if self.config.mode == MultiVoiceMode::Choir {
             let count = self.config.choir_voices as usize;
+            let delayed = match self.config.latency_mode {
+                LatencyMode::Standard => ring(self.write as i32 - OVERLAP_FRAMES as i32),
+                LatencyMode::LowLatency => self.write,
+            };
             for voice in 1..count {
-                ratios[voice] =
-                    (lead as f64 * self.drift_ratio[voice].to_bits() as f64 / 16384.0) as f32;
+                let delay = ring(delayed as i32 - self.delays[voice]);
+                let period = self.lead_period_for(delay, self.write);
+                ratios[voice] = if period == Q6::ZERO {
+                    1.0
+                } else {
+                    (lead as f64 * self.drift_ratio[voice].to_bits() as f64 / 16384.0) as f32
+                };
                 gains[voice] = 1.0;
             }
             count as u8
@@ -2469,7 +2497,11 @@ impl Resynthesis {
         let delay = ring(delayed as i32 - offset);
         let period = self.lead_period_for(delay, self.write);
         self.current_output_period = period;
-        let ratio = self.drift_ratio[voice];
+        let ratio = if period == Q6::ZERO {
+            Q14::ONE
+        } else {
+            self.drift_ratio[voice]
+        };
         self.old_positions[voice] = self.old_positions[voice] + ratio;
         let position = self.move_reader(voice, ratio, period, offset);
         (position, ratio)

@@ -125,6 +125,8 @@ const EXACT_REPLACEMENTS = [
   ["[`HarmonyConfig`]", "`HarmonyConfig`"],
   ["[`MidiChannelMap`]", "`MidiChannelMap`"],
   ["[`CorrectionMidiMode`]", "`CorrectionMidiMode`"],
+  ["[`Self::Custom`]", '`"custom"`'],
+  ["[`VocalRange::Custom`]", '`"custom"`'],
   [
     "[`ControlEvent::Parameter`]",
     '`{ type: "parameter", value }` in `ControlEvent`',
@@ -164,6 +166,7 @@ const EXACT_REPLACEMENTS = [
   ["`0..=u64::MAX`", "from `0n` to `2n ** 64n - 1n` (inclusive)"],
   ["`u64::MAX`", "`2n ** 64n - 1n`"],
   ["`0x1234_abcd`", "`0x1234abcdn`"],
+  ["`vocal_range`", "`vocalRange`"],
   ["`max_frequency_hz`", "`maxFrequencyHz`"],
   ["`min_frequency_hz`", "`minFrequencyHz`"],
   ["`stereo_output`", "`stereoOutput`"],
