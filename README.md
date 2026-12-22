@@ -51,8 +51,8 @@ browsers and Node.js.
   only safe Rust.
 
 The input is mono signed 16-bit PCM or normalized 32-bit floating-point audio
-at 44.1 kHz or 48 kHz. The output is stereo or mono in 16-bit PCM or 32-bit
-floating-point form.
+at an integer rate in 8000..=192000 Hz. The output is stereo or mono in 16-bit
+PCM or 32-bit floating-point form.
 
 ## Installation
 
@@ -137,11 +137,18 @@ fn main() -> Result<(), tunelet::Error> {
 ### TypeScript
 
 ```ts
-import { loadTunelet, Tunelet, defaultConfig } from "tunelet";
+import {
+  loadTunelet,
+  Tunelet,
+  defaultConfig,
+  noteMaskFromKeyScale,
+  semitonesToRatio,
+} from "tunelet";
 
 await loadTunelet();
 const config = defaultConfig();
-config.resynthesis.pitchRatio = 1.25;
+config.resynthesis.correction.notes = noteMaskFromKeyScale("a", "minor");
+config.resynthesis.pitchRatio = semitonesToRatio(4);
 const processor = new Tunelet(48000, 1024, config);
 
 const input = new Int16Array(1024);
@@ -180,6 +187,11 @@ multi-voice mixes.
 `0..=1`. The default is 0. `resynthesis.correction.flex_tune` sets the outer
 fraction of each half-bin where pull toward the target decreases, in `0..=1`.
 The default is 0, which applies full pull across the whole bin.
+
+`resynthesis.correction.vibrato_preserve` sets the fraction of 4..=8 Hz
+vibrato that bypasses correction, in `0..=1`. The default is 0. At 1,
+correction moves the mean pitch to the target note and keeps natural
+vibrato, also at zero retune time.
 
 `resynthesis.dry_mix` sets the dry fraction at the resynthesis stage. The
 dry path starts after Warm and has a delay of 1,593 frames. All six reverb
@@ -232,20 +244,20 @@ To prepare a processor, do these steps:
    limit.
 3. Create a `Processor` with that preparation and a `ProcessorConfig`.
 
-Configuration structures implement `Default`. To select voices and effects,
-edit their fields. To change the sample rate or the block limit, make a new
-processor.
+Configuration structures implement `Default`, and `ProcessorConfig::from_preset`
+returns vocal presets. To select voices and effects, edit their fields. To
+change the sample rate or the block limit, make a new processor.
 
 Select the process function for your output layout:
 
-| Output layout                        | Function for input          | Function for the tail |
-| ------------------------------------ | --------------------------- | --------------------- |
-| `[[i16; 2]]` stereo frames           | `process`                   | `drain`               |
-| `[[f32; 2]]` stereo frames           | `process_f32`               | `drain_f32`           |
-| Separate `i16` left and right slices | `process_planar`            | `drain_planar`        |
-| Separate `f32` left and right slices | `process_planar_f32`        | `drain_planar_f32`    |
-| Mono `i16` slice                     | `process_mono_in_place`     | `drain_mono`          |
-| Mono `f32` slice                     | `process_mono_in_place_f32` | `drain_mono_f32`      |
+| Output layout                        | Function for input          | Function for packed MIDI          | Function for the tail |
+| ------------------------------------ | --------------------------- | --------------------------------- | --------------------- |
+| `[[i16; 2]]` stereo frames           | `process`                   | `process_with_midi`               | `drain`               |
+| `[[f32; 2]]` stereo frames           | `process_f32`               | —                                 | `drain_f32`           |
+| Separate `i16` left and right slices | `process_planar`            | `process_planar_with_midi`        | `drain_planar`        |
+| Separate `f32` left and right slices | `process_planar_f32`        | —                                 | `drain_planar_f32`    |
+| Mono `i16` slice                     | `process_mono_in_place`     | `process_mono_in_place_with_midi` | `drain_mono`          |
+| Mono `f32` slice                     | `process_mono_in_place_f32` | —                                 | `drain_mono_f32`      |
 
 The `f32` methods convert `NaN` input samples to `0`. They clamp other input
 values to `-1.0..=1.0`, multiply by `32767.0` in `f64` and round to `i16`. They
@@ -298,6 +310,14 @@ let events = [
 ];
 processor.process(&input, &mut output, &events)?;
 ```
+
+For blocks that carry only three-byte MIDI messages, give `PackedMidiEvent`
+records to `process_with_midi`, `process_planar_with_midi` or
+`process_mono_in_place_with_midi`. Each record pairs `offset` with `bus` (`0`
+for harmony MIDI, `1` for correction MIDI) and three MIDI bytes in
+`[status, data1, data2]`. `MidiEvent::from_bytes` decodes the bytes without
+heap allocation. If `MidiEvent::from_bytes` returns `Ok(None)`, the processor
+ignores that message after the offset checks succeed.
 
 ### Scalar parameters
 
@@ -375,7 +395,7 @@ These calls read the state of the processor. They do not change the audio.
 | `take_feedback()`    | The same data as `feedback()`, and clears the peak window         |
 | `telemetry()`        | Data for meters and displays (refer to the list below)            |
 | `take_telemetry()`   | The same data as `telemetry()`, and clears its three peak windows |
-| `latency_frames()`   | 1,593 frames of nominal resynthesis latency at both sample rates  |
+| `latency_frames()`   | The nominal delay in host frames (1,593 frames at 44.1 kHz and 48 kHz) |
 | `formant_envelope()` | The LPC envelopes before and after the formant controls           |
 
 `Processor::control_activity()` and `ProcessorConfig::control_activity()`
@@ -395,8 +415,10 @@ The telemetry includes these items:
 `active_voice_ratios()` and `active_voice_gains()` return slices for the active
 voices. The peak windows of the telemetry are independent of the peak window of
 the feedback. In mono calls, the output and reverb wet peaks measure the audio
-after the downmix. The dry path has the 1,593-frame delay. Resampled voices,
-choir delays and effects use different delays.
+after the downmix. At 44.1 kHz and 48 kHz, the processor bypasses rate
+conversion and the dry path has the 1,593-frame delay. Other rates scale the
+core delay to host frames and add the polyphase filter delay. Resampled
+voices, choir delays and effects use different delays.
 
 `formant_envelope()` writes two LPC envelopes into slices of equal length:
 
@@ -405,7 +427,9 @@ choir delays and effects use different delays.
 
 The values are linear and have no absolute level. The formant stage must be
 enabled. The envelopes are those of the model that the audio used for the
-last frame. The method returns `Result<bool, Error>`:
+last frame. If the sample rate is above the internal core rate, the method
+writes zero for frequencies above half of the core rate. The method returns
+`Result<bool, Error>`:
 
 | Result      | Description                                                      |
 | ----------- | ---------------------------------------------------------------- |
@@ -455,7 +479,7 @@ these items:
 
 Both environments use the same imports and the same initialization call. An
 import of the package does not load the binary. Call `loadTunelet()` before
-you use `Tunelet` or `defaultConfig()`.
+you use `Tunelet`, `defaultConfig()` or the other helper functions.
 
 - Node.js reads the packaged binary from a file URL relative to the module.
 - Browsers fetch the served Wasm asset.
@@ -502,28 +526,31 @@ page that opens the JavaScript.
 
 ### TypeScript API
 
-| Operation                         | TypeScript API                                                           |
-| --------------------------------- | ------------------------------------------------------------------------ |
-| Shared initialization             | `loadTunelet(source?)`                                                   |
-| Mono `Int16Array` to stereo       | `process(input, left, right, events?)`                                   |
-| Mono `Float32Array` to stereo     | `processF32(input, left, right, events?)`                                |
-| In-place `Int16Array` mono        | `processMono(audio, events?)`                                            |
-| In-place `Float32Array` mono      | `processMonoF32(audio, events?)`                                         |
-| Fixed `Float32` buffer offsets    | `inputF32Ptr`, `leftF32Ptr`, `rightF32Ptr`                               |
-| Cached `Float32` memory views     | `new TuneletAudioViews(memory, processor)`                               |
-| Zero-copy `Float32` stereo        | `processF32InPlace(frames, events?)`                                     |
-| Zero-copy `Float32` mono          | `processMonoF32InPlace(frames, events?)`                                 |
-| Configuration                     | `config()`, `setConfig(config)`, `defaultConfig()`                       |
-| Control activity                  | `controlActivity()`                                                      |
-| Information about the preparation | `sampleRate`, `maxBlockFrames`, `latencyFrames`                          |
-| Feedback                          | `feedback()`, `takeFeedback()`                                           |
-| Telemetry                         | `telemetry()`, `takeTelemetry()`                                         |
-| Formant envelopes                 | `formantEnvelope(maxFrequencyHz, input, output)`                         |
-| `Int16Array` finite tail          | `beginDrain()`, `drain(left, right)`, `drainMono(audio)`                 |
-| `Float32Array` finite tail        | `beginDrain()`, `drainF32(left, right)`, `drainMonoF32(audio)`           |
-| Zero-copy `Float32` tail          | `beginDrain()`, `drainF32InPlace(frames)`, `drainMonoF32InPlace(frames)` |
-| Configured tail budget            | `tailFrames()`                                                           |
-| Reset or release memory           | `reset()`, `free()`, `views.dispose()`                                   |
+| Operation                         | TypeScript API                                                                               |
+| --------------------------------- | -------------------------------------------------------------------------------------------- |
+| Shared initialization             | `loadTunelet(source?)`                                                                       |
+| Mono `Int16Array` to stereo       | `process(input, left, right, events?)`                                                       |
+| Stereo `Int16Array` with MIDI     | `processWithMidi(input, left, right, midi)`                                                  |
+| Mono `Float32Array` to stereo     | `processF32(input, left, right, events?)`                                                    |
+| In-place `Int16Array` mono        | `processMono(audio, events?)`                                                                |
+| In-place `Int16Array` with MIDI   | `processMonoWithMidi(audio, midi)`                                                           |
+| In-place `Float32Array` mono      | `processMonoF32(audio, events?)`                                                             |
+| Fixed `Float32` buffer offsets    | `inputF32Ptr`, `leftF32Ptr`, `rightF32Ptr`                                                   |
+| Cached `Float32` memory views     | `new TuneletAudioViews(memory, processor)`                                                   |
+| Zero-copy `Float32` stereo        | `processF32InPlace(frames, events?)`                                                         |
+| Zero-copy `Float32` mono          | `processMonoF32InPlace(frames, events?)`                                                     |
+| Configuration                     | `config()`, `setConfig(config)`, `defaultConfig()`, `presetConfig(preset)`                   |
+| Scales and pitch ratios           | `noteMaskFromKeyScale(key, scale)`, `semitonesToRatio(semitones)`, `ratioToSemitones(ratio)` |
+| Control activity                  | `controlActivity()`                                                                          |
+| Information about the preparation | `sampleRate`, `maxBlockFrames`, `latencyFrames`                                              |
+| Feedback                          | `feedback()`, `takeFeedback()`                                                               |
+| Telemetry                         | `telemetry()`, `takeTelemetry()`                                                             |
+| Formant envelopes                 | `formantEnvelope(maxFrequencyHz, input, output)`                                             |
+| `Int16Array` finite tail          | `beginDrain()`, `drain(left, right)`, `drainMono(audio)`                                     |
+| `Float32Array` finite tail        | `beginDrain()`, `drainF32(left, right)`, `drainMonoF32(audio)`                               |
+| Zero-copy `Float32` tail          | `beginDrain()`, `drainF32InPlace(frames)`, `drainMonoF32InPlace(frames)`                     |
+| Configured tail budget            | `tailFrames()`                                                                               |
+| Reset or release memory           | `reset()`, `free()`, `views.dispose()`                                                       |
 
 ### Audio buffers
 
@@ -532,9 +559,9 @@ in-place `Float32` calls. All blocks must fit in `maxBlockFrames`. This
 package does not install an AudioWorklet or an integration with an audio
 device.
 
-For `process`, `processMono`, `drain`, `drainMono`, `processF32`,
-`processMonoF32`, `drainF32` and `drainMonoF32`, pass `Int16Array` or
-`Float32Array` buffers. These rules apply:
+For `process`, `processWithMidi`, `processMono`, `processMonoWithMidi`,
+`drain`, `drainMono`, `processF32`, `processMonoF32`, `drainF32` and
+`drainMonoF32`, pass `Int16Array` or `Float32Array` buffers. These rules apply:
 
 - Stereo output arrays must not overlap.
 - The input can overlap an output, because the binding copies the input
@@ -572,8 +599,8 @@ and `views.right`.
 
 These lifetime rules apply to `Float32` views:
 
-- A new `Tunelet`, `setConfig`, `events`, `controlActivity`, feedback,
-  telemetry or `formantEnvelope` can grow Wasm memory and detach
+- A new `Tunelet`, `setConfig`, `events`, packed MIDI, `controlActivity`,
+  feedback, telemetry or `formantEnvelope` can grow Wasm memory and detach
   `memory.buffer`.
 - Read `views.input` before each input write so `TuneletAudioViews` checks
   `memory.buffer` and refreshes detached views.
@@ -588,14 +615,15 @@ These lifetime rules apply to `Float32` views:
 Configuration objects contain all required fields. They use camelCase names
 and show enums as string literals. To change the configuration, do these steps:
 
-1. Start from `defaultConfig()` or `config()`.
+1. Start from `defaultConfig()`, `presetConfig(preset)` or `config()`.
 2. Edit the necessary fields.
 3. Call `setConfig()`.
 
 If a required field is absent or a value is not valid, the call throws a
 JavaScript `Error`. If an optional field is absent or `undefined`, it gets its
-default. `resynthesis.correction.humanize` and
-`resynthesis.correction.flexTune` default to 0, and
+default. `resynthesis.correction.humanize`,
+`resynthesis.correction.flexTune` and
+`resynthesis.correction.vibratoPreserve` default to 0, and
 `resynthesis.correction.midiMode` defaults to `"momentary"`.
 `resynthesis.harmony.voices` defaults to 4,
 `resynthesis.harmony.midiChannelMap` defaults to `"baseWindow"` and
@@ -633,6 +661,35 @@ Use `correctionMidi` for the separate correction keyboard. The native rules
 for event order and for the validation of the whole block also apply to these
 bindings.
 
+For Web MIDI and `AudioWorklet` hosts, `processWithMidi` and
+`processMonoWithMidi` accept packed three-byte MIDI messages in a
+`Uint32Array`. The array contains `(offset, packedMessage)` word pairs, so
+`midi.length` must be even. Word `2 * i` is the zero-based frame `offset` in
+`0..frames`, and offsets must not decrease.
+
+Word `2 * i + 1` packs the bus and the three MIDI bytes as
+`(bus << 24) | (status << 16) | (data1 << 8) | data2`:
+
+| Bits      | Field    | Valid range   | Description                                   |
+| --------- | -------- | ------------- | --------------------------------------------- |
+| `24..=31` | `bus`    | `0..=1`       | `0` for harmony MIDI, `1` for correction MIDI |
+| `16..=23` | `status` | `0x80..=0xff` | MIDI status byte with channel `status & 0x0f` |
+| `8..=15`  | `data1`  | `0..=127`     | Note number or controller number              |
+| `0..=7`   | `data2`  | `0..=127`     | Velocity or controller value                  |
+
+```ts
+const midi = new Uint32Array(2);
+midi[0] = 0;
+midi[1] = (0 << 24) | (0x90 << 16) | (60 << 8) | 100;
+processor.processWithMidi(input, left, right, midi);
+```
+
+The supported messages are Note On, Note On with zero velocity, Note Off and
+controller 123 (All Notes Off). The processor ignores other three-byte
+messages with valid byte ranges after the offset checks succeed. If
+`midi.length` is odd, a bus is unknown or an offset or MIDI byte is not valid,
+the call rejects the full block. The state and the output then do not change.
+
 ### Feedback, telemetry and formant envelopes
 
 `controlActivity()` returns a `ControlActivity` object with camelCase boolean
@@ -653,14 +710,18 @@ buffers of equal length and returns `false` if no envelope is available.
 In that case, it fills both buffers with zeros. If the lengths are not equal
 or the frequency is not valid, it throws and does not change the buffers. The
 frequency must be finite, more than zero and not more than half of the sample
-rate. The class keeps a buffer for the points, so only the first call and a
-call with more points than before reserve memory.
+rate. If the sample rate is above the internal core rate, the method writes
+zero for frequencies above half of the core rate. The class keeps a buffer for
+the points, so only the first call and a call with more points than before
+reserve memory.
 
 ### Memory allocation
 
 The constructor allocates reusable `i16` and `f32` buffers of length
-`maxBlockFrames`. The processor also keeps an event buffer and uses its
-capacity again across calls. `processF32InPlace`, `processMonoF32InPlace`,
+`maxBlockFrames`. The processor also keeps event and `u32` MIDI buffers and
+uses their capacity again across calls. `processWithMidi` and
+`processMonoWithMidi` copy the `Uint32Array` in one pass and make no event
+objects in JavaScript. `processF32InPlace`, `processMonoF32InPlace`,
 `drainF32InPlace` and `drainMonoF32InPlace` without `events` do not allocate
 Rust storage, make JavaScript views or call JavaScript imports. If Wasm memory
 does not grow, `TuneletAudioViews` also allocates no new `Float32Array` views
@@ -674,6 +735,7 @@ allocate and grow Wasm memory:
 - Configuration conversion.
 - Supplied events when a call gives more events than before, or when an event
   converts a stage configuration.
+- Packed MIDI words when a call gives more words than before.
 - Errors.
 - Control activity, feedback and telemetry.
 - The formant envelopes.
