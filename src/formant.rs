@@ -11,11 +11,13 @@
 //!
 //! Thirty model banks keep the history of the coefficients. Each audio frame
 //! stores a pair of banks and a blend. Thus, a fractional voice reader can
-//! find the model that applies to the audio that it reads again. The inverse
-//! filter has a delay of 441 frames. Resynthesis uses this delay to align
-//! each source sample with the stamp of the frame that filtered it. Audio
-//! and coefficients use Q14 words. All areas use one common scale that the
-//! code sets at runtime. The order of the arithmetic and of the rescale
+//! find the model that applies to the audio that it reads again. In standard
+//! latency mode, the inverse filter has a delay of 441 frames. In low-latency
+//! mode, the stage updates the model every 128 frames and filters the current
+//! frame without delay.
+//!
+//! Audio and coefficients use Q14 words. All areas use one common scale that
+//! the code sets at runtime. The order of the arithmetic and of the rescale
 //! operations changes the output samples.
 
 use crate::error::check_range;
@@ -134,9 +136,99 @@ pub(crate) fn validate_aspiration_cutoff_hz(aspiration_cutoff_hz: f32) -> Result
     )
 }
 
-/// The number of frames in each analysis step. The analysis output has a
-/// delay of this number of frames.
+/// Optional changes to [`FormantConfig`].
+///
+/// Each `None` field keeps its active value on the processor.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[non_exhaustive]
+#[cfg_attr(
+    all(feature = "wasm", target_arch = "wasm32"),
+    derive(serde::Serialize, serde::Deserialize, tsify::Tsify),
+    serde(default, rename_all = "camelCase")
+)]
+pub struct FormantConfigPatch {
+    /// Enables formant analysis and synthesis (`true` or `false`).
+    #[cfg_attr(
+        all(feature = "wasm", target_arch = "wasm32"),
+        serde(skip_serializing_if = "Option::is_none"),
+        tsify(optional, type = "boolean | undefined")
+    )]
+    pub enabled: Option<bool>,
+    /// The vocal-tract width factor, 0.5..=2.
+    #[cfg_attr(
+        all(feature = "wasm", target_arch = "wasm32"),
+        serde(skip_serializing_if = "Option::is_none"),
+        tsify(optional, type = "number | undefined")
+    )]
+    pub width: Option<f32>,
+    /// The vocal-tract length factor, 0.5..=2.
+    #[cfg_attr(
+        all(feature = "wasm", target_arch = "wasm32"),
+        serde(skip_serializing_if = "Option::is_none"),
+        tsify(optional, type = "number | undefined")
+    )]
+    pub stretch: Option<f32>,
+    /// The aspiration level, 0..=1, without a unit.
+    #[cfg_attr(
+        all(feature = "wasm", target_arch = "wasm32"),
+        serde(skip_serializing_if = "Option::is_none"),
+        tsify(optional, type = "number | undefined")
+    )]
+    pub aspiration_mix: Option<f32>,
+    /// The high-pass cutoff for aspiration in hertz, 500..=10000.
+    #[cfg_attr(
+        all(feature = "wasm", target_arch = "wasm32"),
+        serde(skip_serializing_if = "Option::is_none"),
+        tsify(optional, type = "number | undefined")
+    )]
+    pub aspiration_cutoff_hz: Option<f32>,
+}
+
+impl FormantConfigPatch {
+    /// Checks all supplied fields and does not change the processor state.
+    pub(crate) fn validate(self) -> Result<(), Error> {
+        if let Some(width) = self.width {
+            validate_width(width)?;
+        }
+        if let Some(stretch) = self.stretch {
+            validate_stretch(stretch)?;
+        }
+        if let Some(aspiration_mix) = self.aspiration_mix {
+            validate_aspiration_mix(aspiration_mix)?;
+        }
+        if let Some(aspiration_cutoff_hz) = self.aspiration_cutoff_hz {
+            validate_aspiration_cutoff_hz(aspiration_cutoff_hz)?;
+        }
+        Ok(())
+    }
+
+    /// Validates all supplied fields and writes them into `config`.
+    pub(crate) fn apply_to(self, config: &mut FormantConfig) -> Result<(), Error> {
+        self.validate()?;
+        if let Some(enabled) = self.enabled {
+            config.enabled = enabled;
+        }
+        if let Some(width) = self.width {
+            config.width = width;
+        }
+        if let Some(stretch) = self.stretch {
+            config.stretch = stretch;
+        }
+        if let Some(aspiration_mix) = self.aspiration_mix {
+            config.aspiration_mix = aspiration_mix;
+        }
+        if let Some(aspiration_cutoff_hz) = self.aspiration_cutoff_hz {
+            config.aspiration_cutoff_hz = aspiration_cutoff_hz;
+        }
+        Ok(())
+    }
+}
+
+/// The number of frames in each standard analysis step. The standard analysis
+/// output has a delay of this number of frames.
 pub(crate) const ANALYSIS_FRAMES: usize = 441;
+/// The number of frames in each causal low-latency analysis step.
+const CAUSAL_ANALYSIS_FRAMES: usize = 128;
 /// The order of the input LPC predictor and of the synthesis model without
 /// changes.
 const ORDER: usize = 50;
@@ -533,7 +625,7 @@ impl Formant {
     /// The function subtracts the product of the previous sample and the
     /// glottal coefficient. It uses the common signed rounding rule.
     #[inline]
-    pub(crate) fn remove_glottal(&self, sample: i32, previous: i32) -> i32 {
+    fn remove_glottal(&self, sample: i32, previous: i32) -> i32 {
         sample.saturating_sub(round_q14(i64::from(previous) * i64::from(self.glottal)))
     }
     /// Puts the glottal envelope back from a Q14 excitation and the previous
@@ -567,8 +659,33 @@ impl Formant {
             self.input[reverse_write + HISTORY] = filtered;
         }
 
-        self.design(periods, write, output_period_q6);
+        self.design(periods, write, output_period_q6, ANALYSIS_FRAMES);
         self.inverse(write)
+    }
+    /// Stores the pre-emphasized input, tries a model design each 128 frames,
+    /// and filters the current frame without delay.
+    ///
+    /// `write` and the period history must refer to the same full-size ring of
+    /// audio frames. `output_period_q6` is the kept period that sets the
+    /// analysis segments.
+    pub(crate) fn process_causal_analysis(
+        &mut self,
+        sample: i32,
+        previous: i32,
+        periods: &[Q6],
+        write: usize,
+        output_period_q6: i32,
+    ) -> i32 {
+        self.dirty = true;
+        let filtered = self.remove_glottal(sample, previous);
+        let reverse_write = HISTORY - 1 - write;
+        self.input[reverse_write] = filtered;
+        if reverse_write < ORDER {
+            self.input[reverse_write + HISTORY] = filtered;
+        }
+
+        self.design(periods, write, output_period_q6, CAUSAL_ANALYSIS_FRAMES);
+        self.inverse_at(write)
     }
     /// Moves to the next bank and keeps the old bank for the blend.
     ///
@@ -622,8 +739,8 @@ impl Formant {
         }
         self.smooth_index = (self.smooth_index + 1) % 2;
     }
-    /// Tries a model that uses the pitch each ANALYSIS_FRAMES, and stamps
-    /// each frame.
+    /// Tries a model that uses the pitch each `step_frames`, and stamps each
+    /// frame.
     ///
     /// If a pitch is available, the segment folds adjacent cycles and clamps
     /// the period to `rate / 40`. If not, the segment is a window of
@@ -641,14 +758,20 @@ impl Formant {
     ///
     /// If the Durbin analysis fails, smoothing starts again. The selected
     /// bank keeps the inverse coefficients that the analysis wrote.
-    fn design(&mut self, periods: &[Q6], position: usize, output_period_q6: i32) {
+    fn design(
+        &mut self,
+        periods: &[Q6],
+        position: usize,
+        output_period_q6: i32,
+        step_frames: usize,
+    ) {
         let max_period = (self.rate.as_u32() as usize / 40).max(1);
         let period = (output_period_q6.wrapping_shr(6).max(0) as usize).min(max_period);
         let design_now = self.design_counter == 0;
         self.design_counter += 1;
         let one = 16384;
         if design_now {
-            self.design_counter -= ANALYSIS_FRAMES as i32;
+            self.design_counter -= step_frames as i32;
             let count;
             if period == 0 {
                 count = (self.rate.as_u32() as usize + 50) / 100;
@@ -821,16 +944,21 @@ impl Formant {
 
     /// Applies the blended 50th-order prediction-error filter to the delayed
     /// input.
-    ///
-    /// The full sum of Q28 products accumulates in `i64` before one signed
-    /// shift and an `i32` clamp. The function blends the coefficients for the
-    /// current transition. Then it multiplies them with the previous samples.
     fn inverse(&self, position: usize) -> i32 {
         let read = if position < ANALYSIS_FRAMES {
             position + HISTORY - ANALYSIS_FRAMES
         } else {
             position - ANALYSIS_FRAMES
         };
+        self.inverse_at(read)
+    }
+
+    /// Applies the blended 50th-order prediction-error filter to `input[read]`.
+    ///
+    /// The full sum of Q28 products accumulates in `i64` before one signed
+    /// shift and an `i32` clamp. The function blends the coefficients for the
+    /// current transition. Then it multiplies them with the previous samples.
+    fn inverse_at(&self, read: usize) -> i32 {
         let mut blended;
         let coefficients = if let Some(slice) = self.stamp.steady_bank(&self.inverse, true, ORDER) {
             slice
@@ -905,7 +1033,8 @@ impl Formant {
     /// `input` gets the vocal-tract envelope from the analysis. `output` gets
     /// the envelope of the synthesis model, which includes the width gain.
     /// The two responses include the glottal de-emphasis. Point `k` of `n` is
-    /// at the frequency `max_frequency_hz * k / (n - 1)`. The values are
+    /// at the frequency `max_frequency_hz * k / (n - 1)`. Points at
+    /// frequencies above half of the stage rate are zero. The values are
     /// linear and have no absolute level, because the analysis normalizes the
     /// signal energy.
     ///
@@ -946,6 +1075,27 @@ impl Formant {
         } else {
             0.0
         };
+        let core_nyquist = f64::from(self.rate.as_u32()) * 0.5;
+        let max_hz = f64::from(max_frequency_hz);
+        let active = if points > 1 && max_hz > core_nyquist {
+            let nyquist_scaled = core_nyquist * (points - 1) as f64;
+            let mut count = ((nyquist_scaled / max_hz) as usize)
+                .saturating_add(1)
+                .min(points);
+            while count > 1 && max_hz * (count - 1) as f64 > nyquist_scaled {
+                count -= 1;
+            }
+            while count < points && max_hz * count as f64 <= nyquist_scaled {
+                count += 1;
+            }
+            count
+        } else {
+            points
+        };
+        input[active..].fill(0.0);
+        output[active..].fill(0.0);
+        let input = &mut input[..active];
+        let output = &mut output[..active];
         const SCALE: f64 = 1.0 / 16384.0;
         let glottal = self.glottal as f64 * SCALE;
         let width = self.width as f64 * SCALE;
