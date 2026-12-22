@@ -1,17 +1,26 @@
 /**
  * The ESM entry point for browsers, workers and bundlers.
  *
- * Call `loadTunelet()` before you construct processors or read the default
- * configuration. This module exports `TuneletAudioViews` and re-exports all
- * named exports of the module that wasm-bindgen generates. Those exports
- * include `Tunelet`, `defaultConfig`, `initSync` and the configuration,
- * control-activity, event and feedback types.
+ * Call `loadTunelet()` or `initSync()` before you construct processors or read
+ * the default configuration. This module exports
+ * `Tunelet`, `TuneletAudioViews`, `initSync` and the configuration functions
+ * with lifecycle checks. It also re-exports the generated configuration,
+ * control-activity, event, feedback and telemetry types.
  */
-import { init, isUrlLike, loadOnce, TuneletAudioViews } from "./shared.js";
+import { init, isUrlLike, loadOnce } from "./shared.js";
 import type { InitInput, InitOutput } from "./shared.js";
 
 export * from "../pkg/tunelet.js";
-export { TuneletAudioViews };
+export {
+  defaultConfig,
+  initSync,
+  noteMaskFromKeyScale,
+  presetConfig,
+  ratioToSemitones,
+  semitonesToRatio,
+  Tunelet,
+  TuneletAudioViews,
+} from "./shared.js";
 
 /**
  * Initializes the Wasm module one time for this imported package instance.
@@ -39,8 +48,8 @@ export { TuneletAudioViews };
  *
  * @param source The optional Wasm source. The default is the binary in this
  * package.
- * @returns The initialized Wasm exports. Use the re-exported `Tunelet` class
- * for processors.
+ * @returns The initialized Wasm exports. Use the exported `Tunelet` class for
+ * processors.
  */
 export function loadTunelet(
   source?: InitInput | Promise<InitInput>,
