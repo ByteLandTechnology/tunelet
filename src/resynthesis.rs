@@ -85,20 +85,22 @@ pub enum LatencyMode {
 /// period domain.
 ///
 /// Correction is enabled by default, with all chromatic notes, a retune time
-/// of zero, zero humanize, zero flex-tune, zero vibrato preservation and
-/// momentary MIDI mode. Target selection and the smoothing of the correction
-/// ratio occur at each update of the pitch tracking. When a period is tracked,
-/// this update usually occurs every five frames. If the active note table is
-/// empty or correction is disabled, the ratio moves toward 1.0 with
-/// `retune_ms`.
+/// of zero, zero humanize, zero flex-tune, zero vibrato preservation,
+/// momentary MIDI mode and a pitch-bend range of two semitones. Target
+/// selection and the smoothing of the correction ratio occur at each update of
+/// the pitch tracking. When a period is tracked, this update usually occurs
+/// every five frames. If the active note table is empty or correction is
+/// disabled, the ratio moves toward 1.0 with `retune_ms`.
 ///
 /// Correction MIDI replaces the active note table. It does not change this
-/// configuration. In [`CorrectionMidiMode::Momentary`], when all keys in
+/// configuration. The sustain pedal holds released keys, and pitch bend scales
+/// the target ratio. In [`CorrectionMidiMode::Momentary`], when all keys in
 /// 0..=127 release, the configured `notes` load again. In
 /// [`CorrectionMidiMode::Latch`], a chord stays active until
 /// [`MidiEvent::AllNotesOff`], a reset or a scale change. A change to `notes`
 /// or to `enabled` also loads the configured mask again. Reset releases the
-/// correction keys 0..=127 and clears any latched chord.
+/// correction keys 0..=127 and clears sustain, pitch bend and any latched
+/// chord.
 ///
 /// Construction loads the configured `notes` mask with the periods for the
 /// prepared sample rate. Later changes to `notes`, to `enabled` or from
@@ -185,6 +187,21 @@ pub struct CorrectionConfig {
         tsify(optional, type = "CorrectionMidiMode | undefined")
     )]
     pub midi_mode: CorrectionMidiMode,
+    /// The maximum pitch bend in semitones, 0..=24. The default is 2.
+    ///
+    /// A [`MidiEvent::PitchBend`] value of -8192 lowers the target pitch by
+    /// this range, and 8191 raises it by this range. Zero disables pitch bend.
+    /// In JavaScript, the field is optional and an absent or `undefined` value
+    /// gives the default.
+    #[cfg_attr(
+        all(feature = "wasm", target_arch = "wasm32"),
+        serde(
+            default = "default_pitch_bend_semitones",
+            deserialize_with = "deserialize_pitch_bend_semitones"
+        ),
+        tsify(optional, type = "number | undefined")
+    )]
+    pub pitch_bend_semitones: f32,
 }
 
 /// Decodes an optional correction control and maps an absent value to 0.
@@ -194,6 +211,21 @@ fn deserialize_zero_f32<'de, D: serde::Deserializer<'de>>(
 ) -> Result<f32, D::Error> {
     use serde::Deserialize;
     Ok(Option::<f32>::deserialize(deserializer)?.unwrap_or(0.0))
+}
+
+/// The default pitch-bend range in semitones.
+#[cfg(all(feature = "wasm", target_arch = "wasm32"))]
+fn default_pitch_bend_semitones() -> f32 {
+    2.0
+}
+
+/// Decodes an optional pitch-bend range and maps an absent value to 2.
+#[cfg(all(feature = "wasm", target_arch = "wasm32"))]
+fn deserialize_pitch_bend_semitones<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<f32, D::Error> {
+    use serde::Deserialize;
+    Ok(Option::<f32>::deserialize(deserializer)?.unwrap_or_else(default_pitch_bend_semitones))
 }
 
 impl Default for CorrectionConfig {
@@ -206,6 +238,7 @@ impl Default for CorrectionConfig {
             flex_tune: 0.0,
             vibrato_preserve: 0.0,
             midi_mode: CorrectionMidiMode::default(),
+            pitch_bend_semitones: 2.0,
         }
     }
 }
@@ -214,9 +247,9 @@ impl CorrectionConfig {
     /// Validates all fields, also if correction is disabled.
     ///
     /// All values of `enabled`, `notes` and `midi_mode` are valid. `retune_ms`,
-    /// `humanize`, `flex_tune` and `vibrato_preserve` must be finite and in
-    /// their documented inclusive ranges. Validation does not clamp values. It
-    /// does not change the state of the processor.
+    /// `humanize`, `flex_tune`, `vibrato_preserve` and `pitch_bend_semitones`
+    /// must be finite and in their documented inclusive ranges. Validation does
+    /// not clamp values. It does not change the state of the processor.
     ///
     /// # Errors
     ///
@@ -226,7 +259,8 @@ impl CorrectionConfig {
         validate_retune_ms(self.retune_ms)?;
         validate_humanize(self.humanize)?;
         validate_flex_tune(self.flex_tune)?;
-        validate_vibrato_preserve(self.vibrato_preserve)
+        validate_vibrato_preserve(self.vibrato_preserve)?;
+        validate_pitch_bend_semitones(self.pitch_bend_semitones)
     }
 }
 
@@ -252,6 +286,16 @@ fn validate_vibrato_preserve(vibrato_preserve: f32) -> Result<(), Error> {
         vibrato_preserve,
         0.0,
         1.0,
+    )
+}
+
+/// Checks the range of the correction pitch-bend limit.
+fn validate_pitch_bend_semitones(pitch_bend_semitones: f32) -> Result<(), Error> {
+    check_range(
+        "resynthesis.correction.pitch_bend_semitones",
+        pitch_bend_semitones,
+        0.0,
+        24.0,
     )
 }
 
@@ -790,6 +834,9 @@ impl Resynthesis {
             drift_amount: Q14::ZERO,
             previous_output: [Q14::ZERO; 2],
         };
+        result
+            .scale
+            .set_pitch_bend_semitones(config.correction.pitch_bend_semitones);
         result.configure_all();
         result.configure_shift_filters();
         result.create_delays();
@@ -1009,6 +1056,10 @@ impl Resynthesis {
         }
         if old.correction.vibrato_preserve != config.correction.vibrato_preserve {
             self.configure_vibrato_preserve();
+        }
+        if old.correction.pitch_bend_semitones != config.correction.pitch_bend_semitones {
+            self.scale
+                .set_pitch_bend_semitones(config.correction.pitch_bend_semitones);
         }
         if old.pitch_ratio != config.pitch_ratio {
             self.configure_pitch_ratio();
@@ -1590,6 +1641,9 @@ impl Resynthesis {
                         }
                     }
                 }
+            }
+            if self.scale.bend_ratio != Q14::ONE {
+                target_ratio = target_ratio.mul(self.scale.bend_ratio);
             }
         } else {
             self.dwell = Q14::ZERO;

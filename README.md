@@ -189,6 +189,8 @@ multi-voice mixes.
 `0..=1`. The default is 0. `resynthesis.correction.flex_tune` sets the outer
 fraction of each half-bin where pull toward the target decreases, in `0..=1`.
 The default is 0, which applies full pull across the whole bin.
+`resynthesis.correction.pitch_bend_semitones` sets the maximum correction pitch
+bend, in `0..=24`. The default is 2.
 
 `resynthesis.correction.vibrato_preserve` sets the fraction of 4..=8 Hz
 vibrato that bypasses correction, in `0..=1`. The default is 0. At 1,
@@ -225,7 +227,8 @@ with `resynthesis.harmony.source`:
 `resynthesis.harmony.voices` sets the number of interval voices, in `0..=4`.
 The default is 4. `FixedInterval` and `SmartInterval` use the first `voices`
 voices. The other voices release with the usual gain envelope. The chord
-and MIDI sources ignore this field.
+and MIDI sources ignore this field. `resynthesis.harmony.pitch_bend_semitones`
+sets the maximum harmony pitch bend, in `0..=24`. The default is 2.
 
 For `MidiChannels`, `resynthesis.harmony.midi_channel_map` selects `BaseWindow`
 (default) or `WrapFour`. `BaseWindow` assigns channels
@@ -241,6 +244,11 @@ For `ControlEvent::CorrectionMidi`, `resynthesis.correction.midi_mode` selects
 `Momentary` mode, `resynthesis.correction.notes` loads again. `Latch` keeps the
 chord after key release until `MidiEvent::AllNotesOff`, `reset()` or a scale
 change.
+
+While a sustain pedal is active, released notes continue. `MidiChannels` uses
+the pedal and the pitch bend of the channel that plays each voice. The other
+harmony sources and the correction keyboard combine the pedals of all channels
+and use the latest pitch bend.
 
 `resynthesis.harmony_gain` scales the four harmony voices in mono and in
 stereo. It does not scale the lead voice.
@@ -639,6 +647,8 @@ default. `mix`, `punch.mix`, `warm.mix` and `alien.mix` default to 1, and
 `resynthesis.correction.flexTune` and
 `resynthesis.correction.vibratoPreserve` default to 0, and
 `resynthesis.correction.midiMode` defaults to `"momentary"`.
+`resynthesis.correction.pitchBendSemitones` and
+`resynthesis.harmony.pitchBendSemitones` default to 2 (in `0..=24`).
 `resynthesis.harmony.voices` defaults to 4,
 `resynthesis.harmony.midiChannelMap` defaults to `"baseWindow"` and
 `resynthesis.harmony.midiBaseChannel` defaults to 0. The conversion ignores
@@ -673,6 +683,16 @@ A harmony Note On event has this form:
 { offset: 0, event: { type: "midi", value: { type: "noteOn", channel: 0, note: 60, velocity: 100 } } }
 ```
 
+MIDI events also accept `"noteOff"`, `"pitchBend"` (`channel` in `0..=15`,
+`value` in `-8192..=8191`), `"sustainPedal"` (`channel` in `0..=15`, `held` as
+a `boolean`) and `"allNotesOff"`. For example, these events hold the sustain
+pedal and bend the pitch upward:
+
+```ts
+{ offset: 0, event: { type: "midi", value: { type: "sustainPedal", channel: 0, held: true } } }
+{ offset: 0, event: { type: "midi", value: { type: "pitchBend", channel: 0, value: 4096 } } }
+```
+
 Use `correctionMidi` for the separate correction keyboard. The native rules
 for event order and for the validation of the whole block also apply to these
 bindings.
@@ -700,11 +720,12 @@ midi[1] = (0 << 24) | (0x90 << 16) | (60 << 8) | 100;
 processor.processWithMidi(input, left, right, midi);
 ```
 
-The supported messages are Note On, Note On with zero velocity, Note Off and
-controller 123 (All Notes Off). The processor ignores other three-byte
-messages with valid byte ranges after the offset checks succeed. If
-`midi.length` is odd, a bus is unknown or an offset or MIDI byte is not valid,
-the call rejects the full block. The state and the output then do not change.
+The supported messages are Note On, Note On with zero velocity, Note Off, Pitch
+Bend, controller 64 (Sustain Pedal) and controller 123 (All Notes Off). The
+processor ignores other three-byte messages with valid byte ranges after the
+offset checks succeed. If `midi.length` is odd, a bus is unknown or an offset or
+MIDI byte is not valid, the call rejects the full block. The state and the
+output then do not change.
 
 ### Feedback, telemetry and formant envelopes
 

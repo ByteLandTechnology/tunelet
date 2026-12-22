@@ -447,6 +447,7 @@ impl ProcessorConfig {
             harmony_midi_channel_map: midi_channels,
             harmony_midi_base_channel: midi_channels
                 && self.resynthesis.harmony.midi_channel_map == MidiChannelMap::BaseWindow,
+            harmony_pitch_bend_semitones: harmony && (!interval || interval_voices),
             harmony_gain: harmony && (!interval || interval_voices),
             reverb_mode: reverb,
             reverb_mix: reverb,
@@ -510,6 +511,8 @@ pub struct ControlActivity {
     pub harmony_midi_channel_map: bool,
     /// `true` if [`crate::HarmonyConfig::midi_base_channel`] is active.
     pub harmony_midi_base_channel: bool,
+    /// `true` if [`crate::HarmonyConfig::pitch_bend_semitones`] is active.
+    pub harmony_pitch_bend_semitones: bool,
     /// `true` if [`ResynthesisConfig::harmony_gain`] is active.
     pub harmony_gain: bool,
     /// `true` if [`ReverbConfig::mode`] is active.

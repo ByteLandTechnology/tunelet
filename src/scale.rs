@@ -1,6 +1,7 @@
 //! Pitch classes and correction tables, made from scales or held MIDI notes.
 
-use crate::midi::MidiEvent;
+use crate::midi::{bend_ratio, MidiEvent};
+use crate::numeric::fixed::Q14;
 use crate::SampleRate;
 
 /// One of the twelve notes in an octave.
@@ -240,6 +241,17 @@ pub(crate) struct CorrectionTable {
     latched: u128,
     /// If `true`, correction MIDI currently replaces the configured notes.
     midi_active: bool,
+    /// The keys that Note Off released while sustain was active.
+    sustained: u128,
+    /// The sustain-pedal state (controller 64), one bit for each channel.
+    pedals: u16,
+    /// The latest centered 14-bit pitch bend across all channels.
+    pitch_bend: i16,
+    /// The configured maximum pitch bend in semitones.
+    pitch_bend_semitones: f32,
+    /// The Q14 frequency multiplier from `pitch_bend` and
+    /// `pitch_bend_semitones`.
+    pub bend_ratio: Q14,
 }
 
 impl CorrectionTable {
@@ -254,6 +266,11 @@ impl CorrectionTable {
             keyboard: 0,
             latched: 0,
             midi_active: false,
+            sustained: 0,
+            pedals: 0,
+            pitch_bend: 0,
+            pitch_bend_semitones: 2.0,
+            bend_ratio: Q14::ONE,
         };
         result.set_sample_rate(rate);
         result.set_notes(mask);
@@ -304,6 +321,34 @@ impl CorrectionTable {
             self.midpoints[0] = self.midpoints[self.count] / 2;
         }
     }
+    /// Returns the held keys and the keys that sustain holds.
+    fn keys(&self) -> u128 {
+        self.keyboard | self.sustained
+    }
+    /// Updates the pitch-bend range and calculates `bend_ratio` again.
+    pub(crate) fn set_pitch_bend_semitones(&mut self, semitones: f32) {
+        self.pitch_bend_semitones = semitones;
+        self.bend_ratio = bend_ratio(self.pitch_bend, semitones);
+    }
+    /// Releases all keys and pedals and centers the pitch bend.
+    fn clear_keys(&mut self) {
+        self.keyboard = 0;
+        self.latched = 0;
+        self.sustained = 0;
+        self.pedals = 0;
+        self.pitch_bend = 0;
+        self.bend_ratio = Q14::ONE;
+    }
+    /// Loads the held and sustained keys. If there are none, loads `fallback`.
+    fn load_momentary(&mut self, fallback: NoteMask) {
+        let keys = self.keys();
+        self.midi_active = keys != 0;
+        self.set_notes(if keys == 0 {
+            fallback
+        } else {
+            mask_from_bits(keys)
+        });
+    }
     /// Clears any latched chord and loads the configured `fallback` mask.
     pub(crate) fn clear_override(&mut self, fallback: NoteMask) {
         self.latched = 0;
@@ -316,7 +361,7 @@ impl CorrectionTable {
         match mode {
             CorrectionMidiMode::Momentary => {
                 self.latched = 0;
-                if self.keyboard == 0 {
+                if self.keys() == 0 {
                     if self.midi_active {
                         self.midi_active = false;
                         self.set_notes(fallback);
@@ -324,14 +369,14 @@ impl CorrectionTable {
                     }
                 } else {
                     self.midi_active = true;
-                    self.set_notes(mask_from_bits(self.keyboard));
+                    self.set_notes(mask_from_bits(self.keys()));
                     return true;
                 }
                 false
             }
             CorrectionMidiMode::Latch => {
-                if self.keyboard != 0 {
-                    self.latched = self.keyboard;
+                if self.keys() != 0 {
+                    self.latched = self.keys();
                     self.midi_active = true;
                     self.set_notes(mask_from_bits(self.latched));
                     return true;
@@ -340,14 +385,13 @@ impl CorrectionTable {
             }
         }
     }
-    /// Releases all keys 0..=127 and, if correction MIDI was active, loads
+    /// Releases all keys 0..=127, clears sustain and pitch bend and, if correction MIDI was active, loads
     /// `fallback` again.
     ///
     /// If correction MIDI was not active, the prepared target table does not
     /// load again.
     pub(crate) fn reset(&mut self, fallback: NoteMask) {
-        self.keyboard = 0;
-        self.latched = 0;
+        self.clear_keys();
         if self.midi_active {
             self.midi_active = false;
             self.set_notes(fallback);
@@ -355,6 +399,8 @@ impl CorrectionTable {
     }
     /// Applies an event whose MIDI ranges were already checked, and returns
     /// `true` if the active target table changed.
+    ///
+    /// If sustain holds a released key, the key stays in the active table.
     pub(crate) fn apply_validated_midi(
         &mut self,
         event: MidiEvent,
@@ -364,34 +410,54 @@ impl CorrectionTable {
         match event {
             MidiEvent::NoteOn { note, velocity, .. } if velocity != 0 => {
                 let bit = 1_u128 << note;
-                let was_empty = self.keyboard == 0;
+                let was_empty = self.keys() == 0;
                 self.keyboard |= bit;
+                self.sustained &= !bit;
                 self.latched = if was_empty { bit } else { self.latched | bit };
                 self.midi_active = true;
                 let active = match mode {
-                    CorrectionMidiMode::Momentary => self.keyboard,
+                    CorrectionMidiMode::Momentary => self.keys(),
                     CorrectionMidiMode::Latch => self.latched,
                 };
                 self.set_notes(mask_from_bits(active));
                 true
             }
             MidiEvent::NoteOn { note, .. } | MidiEvent::NoteOff { note, .. } => {
-                self.keyboard &= !(1_u128 << note);
+                let released = self.keyboard & (1_u128 << note);
+                self.keyboard &= !released;
+                if self.pedals != 0 {
+                    self.sustained |= released;
+                    return false;
+                }
                 if mode == CorrectionMidiMode::Momentary {
-                    if self.keyboard == 0 {
-                        self.midi_active = false;
-                        self.set_notes(fallback);
-                    } else {
-                        self.midi_active = true;
-                        self.set_notes(mask_from_bits(self.keyboard));
-                    }
+                    self.load_momentary(fallback);
+                    return true;
+                }
+                false
+            }
+            MidiEvent::PitchBend { value, .. } => {
+                self.pitch_bend = value;
+                self.bend_ratio = bend_ratio(value, self.pitch_bend_semitones);
+                false
+            }
+            MidiEvent::SustainPedal { channel, held } => {
+                if held {
+                    self.pedals |= 1 << channel;
+                    return false;
+                }
+                self.pedals &= !(1 << channel);
+                if self.pedals != 0 || self.sustained == 0 {
+                    return false;
+                }
+                self.sustained = 0;
+                if mode == CorrectionMidiMode::Momentary {
+                    self.load_momentary(fallback);
                     return true;
                 }
                 false
             }
             MidiEvent::AllNotesOff => {
-                self.keyboard = 0;
-                self.latched = 0;
+                self.clear_keys();
                 self.midi_active = false;
                 self.set_notes(fallback);
                 true

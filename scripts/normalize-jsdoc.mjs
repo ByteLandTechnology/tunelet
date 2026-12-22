@@ -95,6 +95,10 @@ const EXACT_REPLACEMENTS = [
     '`{ type: "correctionMidi", value }`',
   ],
   ["[`MidiEvent::AllNotesOff`]", '`{ type: "allNotesOff" }`'],
+  [
+    "[`crate::HarmonyConfig::pitch_bend_semitones`]",
+    "`HarmonyConfig.pitchBendSemitones`",
+  ],
   ["[`ReverbConfig::mode`]", "`ReverbConfig.mode`"],
   ["[`ReverbConfig::mix`]", "`ReverbConfig.mix`"],
   ["[`ReverbConfig::diffusion`]", "`ReverbConfig.diffusion`"],
@@ -122,6 +126,9 @@ const EXACT_REPLACEMENTS = [
   ["[`Self::MidiOmni`]", '`"midiOmni"`'],
   ["[`HarmonySource::MidiOmni`]", '`"midiOmni"`'],
   ["[`Self::MidiChannels`]", '`"midiChannels"`'],
+  ["[`crate::HarmonySource::MidiChannels`]", '`"midiChannels"`'],
+  ["[`crate::HarmonySource::MidiOmni`]", '`"midiOmni"`'],
+  ["[`crate::HarmonySource::ChordViaMidi`]", '`"chordViaMidi"`'],
   ["[`HarmonySource::MidiChannels`]", '`"midiChannels"`'],
   ["[`HarmonySource::FixedInterval`]", '`"fixedInterval"`'],
   ["[`HarmonySource::SmartInterval`]", '`"smartInterval"`'],
@@ -140,6 +147,8 @@ const EXACT_REPLACEMENTS = [
   ["[`crate::LatencyMode::LowLatency`]", '`"lowLatency"`'],
   ["[`LatencyMode::LowLatency`]", '`"lowLatency"`'],
   ["[`Preset::LushChoir`]", '`"lushChoir"`'],
+  ["[`MidiEvent::PitchBend`]", '`"pitchBend"`'],
+  ["[`Self::NoteOff`]", '`"noteOff"`'],
   ["`None`", "`undefined`"],
   ["`u64::MAX`", "`2n ** 64n - 1n`"],
   ["`0x1234_abcd`", "`0x1234abcdn`"],
@@ -213,7 +222,7 @@ const PROSE_REPLACEMENTS = [
     "The default enables all twelve pitch classes (`true` in every slot). All\ncombinations of flags are valid, which includes all `false` values.",
   ],
   [
-    /Use\s+\[`crate::ControlEvent::Midi`\]\s+for\s+harmony\.\s+Use\s+\[`crate::ControlEvent::CorrectionMidi`\]\s+for\s+the\s+independent\s+correction\s+keyboard\.\s+The\s+typed\s+representation\s+can\s+contain\s+`u8`\s+values\s+that\s+are\s+not\s+valid\.\s+\[`Self::validate`\]\s+and\s+the\s+event\s+preflight\s+of\s+the\s+processor\s+check\s+the\s+MIDI\s+ranges\./g,
+    /Use\s+\[`crate::ControlEvent::Midi`\]\s+for\s+harmony\.\s+Use\s+\[`crate::ControlEvent::CorrectionMidi`\]\s+for\s+the\s+independent\s+correction\s+keyboard\.\s+The\s+typed\s+representation\s+can\s+contain\s+`u8`\s+and\s+`i16`\s+values\s+that\s+are\s+not\s+valid\.\s+\[`Self::validate`\]\s+and\s+the\s+event\s+preflight\s+of\s+the\s+processor\s+check\s+the\s+MIDI\s+ranges\./g,
     'Use `{ type: "midi", value }` in `ControlEvent` for harmony. Use\n`{ type: "correctionMidi", value }` for the independent correction\nkeyboard. Number fields can hold values outside the MIDI ranges, and\n`Tunelet` checks the ranges before it processes a block.',
   ],
   [
