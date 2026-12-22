@@ -345,11 +345,7 @@ impl Processor {
     /// If the output is larger than the prepared block limit, the method
     /// returns [`Error::BlockTooLarge`] and does not change state or output.
     pub fn drain(&mut self, output: &mut [[i16; 2]]) -> Result<usize, Error> {
-        let count = self.drain_into(output.len(), OutputLayout::Stereo, |index, frame| {
-            output[index] = frame
-        })?;
-        output[count..].fill([0; 2]);
-        Ok(count)
+        self.drain_slice(output, OutputLayout::Stereo, std::convert::identity)
     }
 
     /// Renders the tail into separate output channels of equal size.
@@ -364,14 +360,7 @@ impl Processor {
     /// [`Error::BlockTooLarge`]. If either error occurs, the two channels and
     /// the drain state do not change.
     pub fn drain_planar(&mut self, left: &mut [i16], right: &mut [i16]) -> Result<usize, Error> {
-        Error::check_length(left.len(), right.len())?;
-        let count = self.drain_into(left.len(), OutputLayout::Stereo, |index, frame| {
-            left[index] = frame[0];
-            right[index] = frame[1];
-        })?;
-        left[count..].fill(0);
-        right[count..].fill(0);
-        Ok(count)
+        self.drain_planar_slices(left, right, std::convert::identity)
     }
 
     /// Renders the tail as mono PCM and returns the number of rendered frames.
@@ -388,11 +377,7 @@ impl Processor {
     /// If the output is larger than the prepared block limit, the method
     /// returns [`Error::BlockTooLarge`] before it changes output or state.
     pub fn drain_mono(&mut self, output: &mut [i16]) -> Result<usize, Error> {
-        let count = self.drain_into(output.len(), OutputLayout::Mono, |index, frame| {
-            output[index] = frame[0];
-        })?;
-        output[count..].fill(0);
-        Ok(count)
+        self.drain_slice(output, OutputLayout::Mono, |frame| frame[0])
     }
 
     /// Renders the next stereo tail frames as `f32` pairs and returns their
@@ -408,11 +393,7 @@ impl Processor {
     /// If the output is larger than the prepared block limit, the method
     /// returns [`Error::BlockTooLarge`] and does not change state or output.
     pub fn drain_f32(&mut self, output: &mut [[f32; 2]]) -> Result<usize, Error> {
-        let count = self.drain_into(output.len(), OutputLayout::Stereo, |index, frame| {
-            output[index] = frame.map(pcm_to_f32);
-        })?;
-        output[count..].fill([0.0; 2]);
-        Ok(count)
+        self.drain_slice(output, OutputLayout::Stereo, |frame| frame.map(pcm_to_f32))
     }
 
     /// Renders the tail into separate `f32` output channels of equal size.
@@ -431,14 +412,7 @@ impl Processor {
         left: &mut [f32],
         right: &mut [f32],
     ) -> Result<usize, Error> {
-        Error::check_length(left.len(), right.len())?;
-        let count = self.drain_into(left.len(), OutputLayout::Stereo, |index, frame| {
-            left[index] = pcm_to_f32(frame[0]);
-            right[index] = pcm_to_f32(frame[1]);
-        })?;
-        left[count..].fill(0.0);
-        right[count..].fill(0.0);
-        Ok(count)
+        self.drain_planar_slices(left, right, pcm_to_f32)
     }
 
     /// Renders the tail as mono `f32` audio and returns the number of rendered
@@ -455,11 +429,7 @@ impl Processor {
     /// If the output is larger than the prepared block limit, the method
     /// returns [`Error::BlockTooLarge`] before it changes output or state.
     pub fn drain_mono_f32(&mut self, output: &mut [f32]) -> Result<usize, Error> {
-        let count = self.drain_into(output.len(), OutputLayout::Mono, |index, frame| {
-            output[index] = pcm_to_f32(frame[0]);
-        })?;
-        output[count..].fill(0.0);
-        Ok(count)
+        self.drain_slice(output, OutputLayout::Mono, |frame| pcm_to_f32(frame[0]))
     }
 
     /// Returns the finite tail budget in host frames for the current
@@ -539,7 +509,7 @@ impl Processor {
             resample_ratio: self.last_resample_ratio,
             period_samples: self.scale_period_samples(estimate.period_samples),
             frequency_hz: estimate.frequency_hz,
-            target_midi_note: self.resynthesis.target_note(),
+            target_midi_note: self.resynthesis.target_note(estimate),
             voiced: estimate.voiced,
             peak_level: self.peak as f32 / 32_768.0,
             processed_frames: self.frames,
@@ -562,21 +532,21 @@ impl Processor {
     /// [`take_telemetry`](Self::take_telemetry). The peak windows of the
     /// telemetry are independent of the peak window of [`Feedback`].
     pub fn telemetry(&self) -> Telemetry {
-        let estimate = self.resynthesis.estimate();
+        let feedback = self.feedback();
         let mut voice_ratios = [0.0; 16];
         let mut voice_gains = [0.0; 16];
         let voice_count = self.resynthesis.voices(&mut voice_ratios, &mut voice_gains);
         let (alien_loop, alien_phase) = self.alien.loop_state();
         Telemetry {
-            processed_frames: self.frames,
+            processed_frames: feedback.processed_frames,
             input_peak: self.input_peak as f32 / 32_768.0,
             output_peak: self.output_peaks.map(|peak| peak as f32 / 32_768.0),
             reverb_wet_peak: self.reverb.wet_peak(),
-            resample_ratio: self.last_resample_ratio,
-            period_samples: self.scale_period_samples(estimate.period_samples),
-            frequency_hz: estimate.frequency_hz,
-            target_midi_note: self.resynthesis.target_note(),
-            voiced: estimate.voiced,
+            resample_ratio: feedback.resample_ratio,
+            period_samples: feedback.period_samples,
+            frequency_hz: feedback.frequency_hz,
+            target_midi_note: feedback.target_midi_note,
+            voiced: feedback.voiced,
             clarity: self.resynthesis.clarity(),
             tracking: self.resynthesis.is_tracking(),
             voice_count,
@@ -826,30 +796,12 @@ impl Processor {
         match event.into_inner() {
             ControlEvent::Configure(value) => self.apply_config(value),
             ControlEvent::Resynthesis(value) => {
-                let mut config = self.config;
-                config.resynthesis = value;
-                self.apply_config(config);
+                self.apply_stage(|config| config.resynthesis = value);
             }
-            ControlEvent::Punch(value) => {
-                let mut config = self.config;
-                config.punch = value;
-                self.apply_config(config);
-            }
-            ControlEvent::Warm(value) => {
-                let mut config = self.config;
-                config.warm = value;
-                self.apply_config(config);
-            }
-            ControlEvent::Alien(value) => {
-                let mut config = self.config;
-                config.alien = value;
-                self.apply_config(config);
-            }
-            ControlEvent::Reverb(value) => {
-                let mut config = self.config;
-                config.reverb = value;
-                self.apply_config(config);
-            }
+            ControlEvent::Punch(value) => self.apply_stage(|config| config.punch = value),
+            ControlEvent::Warm(value) => self.apply_stage(|config| config.warm = value),
+            ControlEvent::Alien(value) => self.apply_stage(|config| config.alien = value),
+            ControlEvent::Reverb(value) => self.apply_stage(|config| config.reverb = value),
             ControlEvent::OutputGain(value) => {
                 self.config.output_gain = value;
                 self.drain_remaining = None;
@@ -859,6 +811,14 @@ impl Processor {
             ControlEvent::CorrectionMidi(event) => self.resynthesis.apply_correction_midi(event),
             ControlEvent::Reset => self.reset(),
         }
+    }
+
+    /// Copies the active configuration, updates one stage and applies the
+    /// result.
+    fn apply_stage(&mut self, update: impl FnOnce(&mut ProcessorConfig)) {
+        let mut config = self.config;
+        update(&mut config);
+        self.apply_config(config);
     }
 
     /// Updates one validated scalar parameter, cancels an active drain and
@@ -1137,6 +1097,39 @@ impl Processor {
             cursor = end;
         }
         Ok(())
+    }
+
+    /// Renders tail frames into one slice and writes zeros in the unused
+    /// frames.
+    fn drain_slice<T: Copy + Default>(
+        &mut self,
+        output: &mut [T],
+        layout: OutputLayout,
+        from_frame: impl Fn([i16; 2]) -> T,
+    ) -> Result<usize, Error> {
+        let count = self.drain_into(output.len(), layout, |index, frame| {
+            output[index] = from_frame(frame);
+        })?;
+        output[count..].fill(T::default());
+        Ok(count)
+    }
+
+    /// Checks the channel lengths, renders stereo tail frames and writes zeros
+    /// in the unused samples.
+    fn drain_planar_slices<T: Copy + Default>(
+        &mut self,
+        left: &mut [T],
+        right: &mut [T],
+        from_pcm: impl Fn(i16) -> T,
+    ) -> Result<usize, Error> {
+        Error::check_length(left.len(), right.len())?;
+        let count = self.drain_into(left.len(), OutputLayout::Stereo, |index, frame| {
+            left[index] = from_pcm(frame[0]);
+            right[index] = from_pcm(frame[1]);
+        })?;
+        left[count..].fill(T::default());
+        right[count..].fill(T::default());
+        Ok(count)
     }
 
     /// Renders only the budget that is left. The caller writes zeros in the
@@ -1539,8 +1532,7 @@ impl Telemetry {
     /// If `voice_count` is more than 16, this method limits the slice length
     /// to 16.
     pub fn active_voice_ratios(&self) -> &[f32] {
-        let count = usize::from(self.voice_count).min(self.voice_ratios.len());
-        &self.voice_ratios[..count]
+        self.active_voice_slice(&self.voice_ratios)
     }
 
     /// Returns the linear gains of the active voices, from `0` to
@@ -1549,7 +1541,12 @@ impl Telemetry {
     /// If `voice_count` is more than 16, this method limits the slice length
     /// to 16.
     pub fn active_voice_gains(&self) -> &[f32] {
-        let count = usize::from(self.voice_count).min(self.voice_gains.len());
-        &self.voice_gains[..count]
+        self.active_voice_slice(&self.voice_gains)
+    }
+
+    /// Limits a 16-voice array to [`voice_count`](Self::voice_count) entries.
+    fn active_voice_slice<'a>(&self, values: &'a [f32; 16]) -> &'a [f32] {
+        let count = usize::from(self.voice_count).min(values.len());
+        &values[..count]
     }
 }
