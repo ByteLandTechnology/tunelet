@@ -193,9 +193,11 @@ vibrato that bypasses correction, in `0..=1`. The default is 0. At 1,
 correction moves the mean pitch to the target note and keeps natural
 vibrato, also at zero retune time.
 
-`resynthesis.dry_mix` sets the dry fraction at the resynthesis stage. The
-dry path starts after Warm and has a delay of 1,593 frames. All six reverb
-modes keep the stereo dry signal.
+`resynthesis.latency_mode` selects `Standard` (1,593 nominal core frames,
+default) or `LowLatency` (50 nominal core frames, causal formant analysis).
+`resynthesis.dry_mix` sets the dry fraction at the resynthesis stage. The dry
+path starts after Warm and uses the same 1,593-frame or 50-frame delay. All
+six reverb modes keep the stereo dry signal.
 
 ### Harmony sources
 
@@ -395,7 +397,7 @@ These calls read the state of the processor. They do not change the audio.
 | `take_feedback()`    | The same data as `feedback()`, and clears the peak window         |
 | `telemetry()`        | Data for meters and displays (refer to the list below)            |
 | `take_telemetry()`   | The same data as `telemetry()`, and clears its three peak windows |
-| `latency_frames()`   | The nominal delay in host frames (1,593 frames at 44.1 kHz and 48 kHz) |
+| `latency_frames()`   | The nominal delay in host frames for the active latency mode      |
 | `formant_envelope()` | The LPC envelopes before and after the formant controls           |
 
 `Processor::control_activity()` and `ProcessorConfig::control_activity()`
@@ -416,9 +418,10 @@ The telemetry includes these items:
 voices. The peak windows of the telemetry are independent of the peak window of
 the feedback. In mono calls, the output and reverb wet peaks measure the audio
 after the downmix. At 44.1 kHz and 48 kHz, the processor bypasses rate
-conversion and the dry path has the 1,593-frame delay. Other rates scale the
-core delay to host frames and add the polyphase filter delay. Resampled
-voices, choir delays and effects use different delays.
+conversion. The dry path then has a delay of 1,593 frames in `Standard` or 50
+frames in `LowLatency`. Other rates scale the core delay to host frames and add
+the polyphase filter delay. Resampled voices, choir delays and effects use
+different delays.
 
 `formant_envelope()` writes two LPC envelopes into slices of equal length:
 
@@ -621,7 +624,8 @@ and show enums as string literals. To change the configuration, do these steps:
 
 If a required field is absent or a value is not valid, the call throws a
 JavaScript `Error`. If an optional field is absent or `undefined`, it gets its
-default. `resynthesis.correction.humanize`,
+default. `resynthesis.latencyMode` defaults to `"standard"`.
+`resynthesis.correction.humanize`,
 `resynthesis.correction.flexTune` and
 `resynthesis.correction.vibratoPreserve` default to 0, and
 `resynthesis.correction.midiMode` defaults to `"momentary"`.

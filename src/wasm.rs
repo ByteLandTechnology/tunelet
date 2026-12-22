@@ -22,6 +22,7 @@
 //! - Enum values are strings.
 //! - Each object must contain all required fields.
 //! - If an optional field is absent or `undefined`, it gets its default.
+//! - The optional `latencyMode` field of resynthesis defaults to `"standard"`.
 //! - The optional correction `humanize`, `flexTune` and `vibratoPreserve`
 //!   fields default to 0, and `midiMode` defaults to `"momentary"`.
 //! - The optional harmony `voices` field defaults to 4, `midiChannelMap`
@@ -334,11 +335,11 @@ impl WasmProcessor {
 
     /// The nominal latency in host frames.
     ///
-    /// At 44.1 kHz and 48 kHz, the value is 1,593 frames and the dry path has
-    /// the same delay. At other rates, the value scales the core delay to host
-    /// frames and adds the polyphase filter delay. Resampled voices, choir
-    /// delays and effects have their own timing. Thus, this value does not
-    /// align all paths.
+    /// At 44.1 kHz and 48 kHz, the value is 1,593 frames in `"standard"` mode
+    /// or 50 frames in `"lowLatency"` mode, and the dry path has the same delay.
+    /// At other rates, the value scales the core delay to host frames and adds
+    /// the polyphase filter delay. Resampled voices, choir delays and effects
+    /// have their own timing. Thus, this value does not align all paths.
     #[wasm_bindgen(getter, js_name = latencyFrames)]
     pub fn latency_frames(&self) -> usize {
         self.processor.latency_frames()
