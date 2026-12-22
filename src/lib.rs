@@ -1,7 +1,9 @@
 //! A crate for vocal pitch correction, choir, harmony, formant control and effects.
 //!
 //! [`Processor`] changes mono signed 16-bit PCM into the same number of stereo
-//! or mono frames. The sample rate is 44.1 kHz or 48 kHz. The signal chain is
+//! or mono frames. The sample rate is an integer in 8000..=192000 Hz. At rates
+//! other than 44.1 kHz and 48 kHz, a fixed-point polyphase resampler converts
+//! to and from the 44.1 kHz or 48 kHz core. The signal chain is
 //! Punch → Warm → pitch tracking and resynthesis → Alien → reverb → output
 //! gain. The default configuration enables chromatic pitch correction and one
 //! choir voice. The optional effects and the formant stage are disabled.
@@ -10,8 +12,9 @@
 //!
 //! [`PrepareConfig`] sets the sample rate. It also sets the maximum number of
 //! frames for one process call or one drain call. To make a
-//! [`ProcessorConfig`], start from its default value and change its public
-//! stage fields. Then give it to [`Processor::new`]. All configuration ranges
+//! [`ProcessorConfig`], start from its default value or
+//! [`ProcessorConfig::from_preset`] and change its public stage fields. Then
+//! give it to [`Processor::new`]. All configuration ranges
 //! are inclusive, unless the documentation tells you differently.
 //! Floating-point controls must be finite.
 //!
@@ -53,8 +56,12 @@
 //! empty block accepts no events.
 //!
 //! [`ControlEvent::Midi`] controls harmony. [`ControlEvent::CorrectionMidi`]
-//! selects the correction pitch classes independently. The processor does not
-//! keep MIDI controls in a queue after the current call.
+//! selects the correction pitch classes independently. For blocks that carry
+//! only three-byte MIDI messages, [`PackedMidiEvent`] and
+//! [`Processor::process_with_midi`], [`Processor::process_planar_with_midi`]
+//! and [`Processor::process_mono_in_place_with_midi`] decode messages directly
+//! through [`MidiEvent::from_bytes`]. The processor does not keep MIDI
+//! controls in a queue after the current call.
 //!
 //! # Feedback, latency and lifecycle
 //!
@@ -63,9 +70,10 @@
 //! [`Processor::take_feedback`] also clears the peak window. The pitch
 //! reporting bounds change only the reports. They do not change the detection
 //! or the audio signal. [`Processor::latency_frames`] gives the nominal
-//! resynthesis and dry delay: 1,593 frames in [`LatencyMode::Standard`] or 50
-//! frames in [`LatencyMode::LowLatency`]. Voice delays, pitch changes and
-//! effects have their own timing.
+//! delay in host frames, which the dry path also uses. At 44.1 kHz and 48 kHz,
+//! the delay is 1,593 frames in [`LatencyMode::Standard`] or 50 frames in
+//! [`LatencyMode::LowLatency`]. Voice delays, pitch changes and effects have
+//! their own timing.
 //!
 //! [`Processor::control_activity`] and [`ProcessorConfig::control_activity`]
 //! give [`ControlActivity`], which shows the active choir, harmony and reverb
@@ -106,9 +114,12 @@
 //!
 //! To export JavaScript bindings and generated TypeScript definitions, enable
 //! the optional `wasm` feature for `wasm32-unknown-unknown`. The binding owns
-//! reusable `i16` and `f32` buffers, and exposes fixed `f32` pointers for
-//! in-place audio. Configuration conversion, event conversion, feedback objects
-//! and errors cause more allocation at the JavaScript boundary.
+//! reusable `i16`, `f32`, event and packed MIDI buffers, and exposes fixed
+//! `f32` pointers for in-place audio. Configuration conversion, event
+//! conversion, initial buffer growth, feedback objects and errors cause more
+//! allocation at the JavaScript boundary. Packed MIDI calls copy a
+//! `Uint32Array` in one call and do not allocate after the buffer reserves
+//! enough capacity.
 //! Refer to the README for how to build the shared package for browsers and
 //! Node.js.
 
@@ -129,25 +140,30 @@ mod midi;
 mod numeric;
 mod pitch;
 mod processor;
+mod resample;
 mod resynthesis;
 mod scale;
 
 #[cfg(all(feature = "wasm", target_arch = "wasm32"))]
 pub mod wasm;
 
-pub use config::{ControlActivity, PrepareConfig, ProcessorConfig, SampleRate};
+pub use config::{
+    ratio_to_semitones, semitones_to_ratio, ControlActivity, PrepareConfig, Preset,
+    ProcessorConfig, SampleRate,
+};
 pub use effects::alien::AlienConfig;
 pub use effects::punch::PunchConfig;
 pub use effects::reverb::{ReverbConfig, ReverbMode};
 pub use effects::warm::WarmConfig;
 pub use error::{ConfigProblem, Error, EventProblem};
-pub use events::{ControlEvent, ParameterControl, TimedEvent};
+pub use events::{ControlEvent, PackedMidiEvent, ParameterControl, TimedEvent};
 pub use formant::FormantConfig;
 pub use harmony::{
-    ChordDegree, ChordName, HarmonyConfig, HarmonyScale, HarmonySource, Inversion, HARMONY_VOICES,
+    ChordDegree, ChordName, HarmonyConfig, HarmonyScale, HarmonySource, Inversion, MidiChannelMap,
+    HARMONY_VOICES,
 };
 pub use midi::MidiEvent;
 pub use pitch::PitchConfig;
 pub use processor::{Feedback, Processor, Telemetry};
 pub use resynthesis::{CorrectionConfig, LatencyMode, MultiVoiceMode, ResynthesisConfig};
-pub use scale::{CorrectionScale, NoteMask, PitchClass};
+pub use scale::{CorrectionMidiMode, CorrectionScale, NoteMask, PitchClass};
