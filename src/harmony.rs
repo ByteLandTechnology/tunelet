@@ -263,6 +263,9 @@ pub enum Inversion {
 /// - Four voices for the interval sources.
 /// - [`MidiChannelMap::BaseWindow`] with base channel 0.
 /// - A pitch-bend range of two semitones.
+/// - Unity voice gains and no voice mutes.
+/// - Stereo voice pans of -1/3, 1/3, -1 and 1.
+/// - Unity voice formant stretch and width.
 ///
 /// These settings configure all sources. Only the fields for the selected
 /// source change the target notes. Validation always checks all fields.
@@ -392,7 +395,87 @@ pub struct HarmonyConfig {
         tsify(optional, type = "number | undefined")
     )]
     pub pitch_bend_semitones: f32,
+    /// Four linear gains for the harmony voices, each in 0..=1. The default
+    /// is `[1.0; 4]`.
+    ///
+    /// Each value multiplies [`crate::ResynthesisConfig::harmony_gain`] and
+    /// the envelope of that voice. A value of zero mutes that voice. In
+    /// JavaScript, the field is optional and an absent or `undefined` value
+    /// gives the default.
+    #[cfg_attr(
+        all(feature = "wasm", target_arch = "wasm32"),
+        serde(
+            default = "default_voice_unity",
+            deserialize_with = "deserialize_voice_unity"
+        ),
+        tsify(optional, type = "[number, number, number, number] | undefined")
+    )]
+    pub voice_gains: [f32; HARMONY_VOICES],
+    /// Four stereo pan positions for the harmony voices, each in -1..=1. The
+    /// default is `[-1.0 / 3.0, 1.0 / 3.0, -1.0, 1.0]`.
+    ///
+    /// A value of -1 sends the voice to the left channel. A value of 0
+    /// centers the voice, and 1 sends it to the right channel. This control
+    /// applies only if [`crate::ResynthesisConfig::stereo_output`] is `true`.
+    /// In JavaScript, the field is optional and an absent or `undefined` value
+    /// gives the default.
+    #[cfg_attr(
+        all(feature = "wasm", target_arch = "wasm32"),
+        serde(
+            default = "default_voice_pans",
+            deserialize_with = "deserialize_voice_pans"
+        ),
+        tsify(optional, type = "[number, number, number, number] | undefined")
+    )]
+    pub voice_pans: [f32; HARMONY_VOICES],
+    /// Four mutes for the harmony voices. The default is `[false; 4]`.
+    ///
+    /// If an entry is `true`, that voice outputs zero amplitude immediately.
+    /// In JavaScript, the field is optional and an absent or `undefined` value
+    /// gives the default.
+    #[cfg_attr(
+        all(feature = "wasm", target_arch = "wasm32"),
+        serde(default, deserialize_with = "deserialize_voice_mutes"),
+        tsify(optional, type = "[boolean, boolean, boolean, boolean] | undefined")
+    )]
+    pub voice_mutes: [bool; HARMONY_VOICES],
+    /// Four vocal-tract length factors for the harmony voices, each in
+    /// 0.5..=2. The default is `[1.0; 4]`.
+    ///
+    /// Each value multiplies [`crate::FormantConfig::stretch`] for that
+    /// voice, and the stage clamps the product to 0.5..=2. This control
+    /// applies only if [`crate::FormantConfig::enabled`] is `true`. In
+    /// JavaScript, the field is optional and an absent or `undefined` value
+    /// gives the default.
+    #[cfg_attr(
+        all(feature = "wasm", target_arch = "wasm32"),
+        serde(
+            default = "default_voice_unity",
+            deserialize_with = "deserialize_voice_unity"
+        ),
+        tsify(optional, type = "[number, number, number, number] | undefined")
+    )]
+    pub voice_formant_stretch: [f32; HARMONY_VOICES],
+    /// Four vocal-tract width factors for the harmony voices, each in
+    /// 0.5..=2. The default is `[1.0; 4]`.
+    ///
+    /// Each value multiplies [`crate::FormantConfig::width`] for that voice,
+    /// and the stage clamps the product to 0.5..=2. This control applies only
+    /// if [`crate::FormantConfig::enabled`] is `true`. In JavaScript, the
+    /// field is optional and an absent or `undefined` value gives the default.
+    #[cfg_attr(
+        all(feature = "wasm", target_arch = "wasm32"),
+        serde(
+            default = "default_voice_unity",
+            deserialize_with = "deserialize_voice_unity"
+        ),
+        tsify(optional, type = "[number, number, number, number] | undefined")
+    )]
+    pub voice_formant_width: [f32; HARMONY_VOICES],
 }
+
+/// The default stereo pan positions for the four harmony voices.
+const DEFAULT_VOICE_PANS: [f32; HARMONY_VOICES] = [-1.0 / 3.0, 1.0 / 3.0, -1.0, 1.0];
 
 /// The default count of interval voices: all of them.
 #[cfg(all(feature = "wasm", target_arch = "wasm32"))]
@@ -434,6 +517,47 @@ fn deserialize_pitch_bend_semitones<'de, D: serde::Deserializer<'de>>(
     Ok(Option::<f32>::deserialize(deserializer)?.unwrap_or_else(default_pitch_bend_semitones))
 }
 
+/// The default unity multipliers for the four harmony voices.
+#[cfg(all(feature = "wasm", target_arch = "wasm32"))]
+fn default_voice_unity() -> [f32; HARMONY_VOICES] {
+    [1.0; HARMONY_VOICES]
+}
+
+/// Decodes optional unity multipliers and maps `undefined` to `[1.0; 4]`.
+#[cfg(all(feature = "wasm", target_arch = "wasm32"))]
+fn deserialize_voice_unity<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<[f32; HARMONY_VOICES], D::Error> {
+    use serde::Deserialize;
+    Ok(Option::<[f32; HARMONY_VOICES]>::deserialize(deserializer)?
+        .unwrap_or_else(default_voice_unity))
+}
+
+/// The default stereo pan positions for JavaScript deserialization.
+#[cfg(all(feature = "wasm", target_arch = "wasm32"))]
+fn default_voice_pans() -> [f32; HARMONY_VOICES] {
+    DEFAULT_VOICE_PANS
+}
+
+/// Decodes optional stereo voice pans and maps `undefined` to the defaults.
+#[cfg(all(feature = "wasm", target_arch = "wasm32"))]
+fn deserialize_voice_pans<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<[f32; HARMONY_VOICES], D::Error> {
+    use serde::Deserialize;
+    Ok(Option::<[f32; HARMONY_VOICES]>::deserialize(deserializer)?
+        .unwrap_or_else(default_voice_pans))
+}
+
+/// Decodes optional voice mutes and maps `undefined` to `[false; 4]`.
+#[cfg(all(feature = "wasm", target_arch = "wasm32"))]
+fn deserialize_voice_mutes<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<[bool; HARMONY_VOICES], D::Error> {
+    use serde::Deserialize;
+    Ok(Option::<[bool; HARMONY_VOICES]>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 impl Default for HarmonyConfig {
     fn default() -> Self {
         Self {
@@ -452,6 +576,11 @@ impl Default for HarmonyConfig {
             midi_channel_map: MidiChannelMap::BaseWindow,
             midi_base_channel: 0,
             pitch_bend_semitones: 2.0,
+            voice_gains: [1.0; HARMONY_VOICES],
+            voice_pans: DEFAULT_VOICE_PANS,
+            voice_mutes: [false; HARMONY_VOICES],
+            voice_formant_stretch: [1.0; HARMONY_VOICES],
+            voice_formant_width: [1.0; HARMONY_VOICES],
         }
     }
 }
@@ -478,7 +607,11 @@ impl HarmonyConfig {
         validate_register_percent(self.register_percent)?;
         validate_voicing_spread_percent(self.voicing_spread_percent)?;
         validate_portamento_ms(self.portamento_ms)?;
-        validate_pitch_bend_semitones(self.pitch_bend_semitones)
+        validate_pitch_bend_semitones(self.pitch_bend_semitones)?;
+        validate_voice_gains(self.voice_gains)?;
+        validate_voice_pans(self.voice_pans)?;
+        validate_voice_formant_stretch(self.voice_formant_stretch)?;
+        validate_voice_formant_width(self.voice_formant_width)
     }
 
     /// If `channel` is in the active window, returns its voice index 0..=3.
@@ -672,6 +805,42 @@ impl MidiKeybed {
             }
         }
     }
+}
+
+/// Checks the four linear voice gains of harmony.
+fn validate_voice_gains(voice_gains: [f32; HARMONY_VOICES]) -> Result<(), Error> {
+    for gain in voice_gains {
+        check_range("resynthesis.harmony.voice_gains", gain, 0.0, 1.0)?;
+    }
+    Ok(())
+}
+
+/// Checks the four stereo voice pan positions of harmony.
+fn validate_voice_pans(voice_pans: [f32; HARMONY_VOICES]) -> Result<(), Error> {
+    for pan in voice_pans {
+        check_range("resynthesis.harmony.voice_pans", pan, -1.0, 1.0)?;
+    }
+    Ok(())
+}
+
+/// Checks the four vocal-tract length factors of harmony.
+fn validate_voice_formant_stretch(
+    voice_formant_stretch: [f32; HARMONY_VOICES],
+) -> Result<(), Error> {
+    for stretch in voice_formant_stretch {
+        let field = "resynthesis.harmony.voice_formant_stretch";
+        check_range(field, stretch, 0.5, 2.0)?;
+    }
+    Ok(())
+}
+
+/// Checks the four vocal-tract width factors of harmony.
+fn validate_voice_formant_width(voice_formant_width: [f32; HARMONY_VOICES]) -> Result<(), Error> {
+    for width in voice_formant_width {
+        let field = "resynthesis.harmony.voice_formant_width";
+        check_range(field, width, 0.5, 2.0)?;
+    }
+    Ok(())
 }
 
 /// Checks the four fixed semitone offsets of harmony.
@@ -869,6 +1038,43 @@ pub struct HarmonyConfigPatch {
         tsify(optional, type = "number | undefined")
     )]
     pub pitch_bend_semitones: Option<f32>,
+    /// Four linear gains for the harmony voices, each in 0..=1.
+    #[cfg_attr(
+        all(feature = "wasm", target_arch = "wasm32"),
+        serde(skip_serializing_if = "Option::is_none"),
+        tsify(optional, type = "[number, number, number, number] | undefined")
+    )]
+    pub voice_gains: Option<[f32; HARMONY_VOICES]>,
+    /// Four stereo pan positions for the harmony voices, each in -1..=1.
+    #[cfg_attr(
+        all(feature = "wasm", target_arch = "wasm32"),
+        serde(skip_serializing_if = "Option::is_none"),
+        tsify(optional, type = "[number, number, number, number] | undefined")
+    )]
+    pub voice_pans: Option<[f32; HARMONY_VOICES]>,
+    /// Four mutes for the harmony voices (`true` or `false`).
+    #[cfg_attr(
+        all(feature = "wasm", target_arch = "wasm32"),
+        serde(skip_serializing_if = "Option::is_none"),
+        tsify(optional, type = "[boolean, boolean, boolean, boolean] | undefined")
+    )]
+    pub voice_mutes: Option<[bool; HARMONY_VOICES]>,
+    /// Four vocal-tract length factors for the harmony voices, each in
+    /// 0.5..=2.
+    #[cfg_attr(
+        all(feature = "wasm", target_arch = "wasm32"),
+        serde(skip_serializing_if = "Option::is_none"),
+        tsify(optional, type = "[number, number, number, number] | undefined")
+    )]
+    pub voice_formant_stretch: Option<[f32; HARMONY_VOICES]>,
+    /// Four vocal-tract width factors for the harmony voices, each in
+    /// 0.5..=2.
+    #[cfg_attr(
+        all(feature = "wasm", target_arch = "wasm32"),
+        serde(skip_serializing_if = "Option::is_none"),
+        tsify(optional, type = "[number, number, number, number] | undefined")
+    )]
+    pub voice_formant_width: Option<[f32; HARMONY_VOICES]>,
 }
 
 impl HarmonyConfigPatch {
@@ -897,6 +1103,18 @@ impl HarmonyConfigPatch {
         }
         if let Some(pitch_bend_semitones) = self.pitch_bend_semitones {
             validate_pitch_bend_semitones(pitch_bend_semitones)?;
+        }
+        if let Some(voice_gains) = self.voice_gains {
+            validate_voice_gains(voice_gains)?;
+        }
+        if let Some(voice_pans) = self.voice_pans {
+            validate_voice_pans(voice_pans)?;
+        }
+        if let Some(voice_formant_stretch) = self.voice_formant_stretch {
+            validate_voice_formant_stretch(voice_formant_stretch)?;
+        }
+        if let Some(voice_formant_width) = self.voice_formant_width {
+            validate_voice_formant_width(voice_formant_width)?;
         }
         Ok(())
     }
@@ -948,6 +1166,21 @@ impl HarmonyConfigPatch {
         }
         if let Some(pitch_bend_semitones) = self.pitch_bend_semitones {
             config.pitch_bend_semitones = pitch_bend_semitones;
+        }
+        if let Some(voice_gains) = self.voice_gains {
+            config.voice_gains = voice_gains;
+        }
+        if let Some(voice_pans) = self.voice_pans {
+            config.voice_pans = voice_pans;
+        }
+        if let Some(voice_mutes) = self.voice_mutes {
+            config.voice_mutes = voice_mutes;
+        }
+        if let Some(voice_formant_stretch) = self.voice_formant_stretch {
+            config.voice_formant_stretch = voice_formant_stretch;
+        }
+        if let Some(voice_formant_width) = self.voice_formant_width {
+            config.voice_formant_width = voice_formant_width;
         }
         Ok(())
     }

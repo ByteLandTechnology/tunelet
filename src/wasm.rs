@@ -30,6 +30,12 @@
 //!   fields default to 0, and `midiMode` defaults to `"momentary"`.
 //! - The optional harmony `voices` field defaults to 4, `midiChannelMap`
 //!   defaults to `"baseWindow"` and `midiBaseChannel` defaults to 0.
+//! - The optional `resynthesis.leadGain` field defaults to 1.
+//! - The optional harmony `voiceGains`, `voiceFormantStretch` and
+//!   `voiceFormantWidth` fields default to `[1, 1, 1, 1]`.
+//! - The optional harmony `voicePans` field defaults to `[-1/3, 1/3, -1, 1]`.
+//! - The optional harmony `voiceMutes` field defaults to
+//!   `[false, false, false, false]`.
 //! - The optional correction and harmony `pitchBendSemitones` fields are in
 //!   0..=24 and default to 2.
 //! - Patch objects in `ProcessorConfigPatch` can omit fields that do not
@@ -948,8 +954,8 @@ impl WasmProcessor {
     /// the active configuration.
     ///
     /// A `false` flag means that the related control makes no sample change in
-    /// the active voice mode, harmony source, channel map or reverb network.
-    /// The audio state does not change.
+    /// the active voice, stereo, harmony, channel map, formant or reverb
+    /// settings. The audio state does not change.
     ///
     /// # Errors
     ///
@@ -994,14 +1000,18 @@ impl WasmProcessor {
         Ok(telemetry)
     }
 
-    /// Writes the formant envelopes of the current model into two
-    /// `Float32Array` buffers of equal length.
+    /// Writes the formant envelopes of the current lead vocal-tract model into
+    /// two `Float32Array` buffers of equal length.
     ///
     /// `input` gets the vocal-tract envelope that the LPC analysis found.
-    /// `output` gets the envelope after the width and stretch controls. Point
-    /// `k` of `n` is at the frequency `maxFrequencyHz * k / (n - 1)`. The
-    /// values are linear magnitudes with no absolute level. Scale them for a
-    /// display.
+    /// `output` gets the lead (slot 0) synthesis envelope after
+    /// [`crate::FormantConfig::width`] and [`crate::FormantConfig::stretch`].
+    /// It does not include [`crate::HarmonyConfig::voice_formant_width`] or
+    /// [`crate::HarmonyConfig::voice_formant_stretch`].
+    ///
+    /// Point `k` of `n` is at the frequency `maxFrequencyHz * k / (n - 1)`.
+    /// The values are linear magnitudes with no absolute level. Scale them for
+    /// a display.
     ///
     /// `maxFrequencyHz` must be finite, more than zero and not more than half
     /// of the sample rate. If the sample rate is above the internal core rate,

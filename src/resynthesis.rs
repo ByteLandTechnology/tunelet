@@ -12,8 +12,8 @@
 //!
 //! Choir renders the lead voice first. Then it makes delayed secondary voices
 //! with drift from the lead history. Harmony renders the lead voice and four
-//! readers with independent controls. It applies formant synthesis after the
-//! voices are mixed.
+//! readers with independent controls. It applies formant synthesis to each
+//! active voice before the stereo pan sum.
 //!
 //! A reader jumps by one pitch period to stay in a range behind the writer.
 //! All active Choir and Harmony voices use a crossfade across these jumps.
@@ -509,11 +509,29 @@ pub struct ResynthesisConfig {
     /// Validation applies to these controls, and they can receive MIDI, also
     /// while Choir is selected.
     pub harmony: HarmonyConfig,
-    /// The linear gain of the four harmony voices, 0..=1. The default is 0.5.
+    /// The linear gain of the lead voice in Harmony mode, 0..=1. The default
+    /// is 1.
     ///
-    /// If `stereo_output` is `true`, the stereo pan gains include this gain.
-    /// If `stereo_output` is `false`, this gain scales each harmony voice
-    /// directly. It does not scale the lead voice.
+    /// A value of zero mutes the lead voice so only the harmony voices sound.
+    /// Choir does not use this value. In JavaScript, the field is optional
+    /// and an absent or `undefined` value gives the default.
+    #[cfg_attr(
+        all(feature = "wasm", target_arch = "wasm32"),
+        serde(
+            default = "default_lead_gain",
+            deserialize_with = "deserialize_lead_gain"
+        ),
+        tsify(optional, type = "number | undefined")
+    )]
+    pub lead_gain: f32,
+    /// The master linear gain of the four harmony voices, 0..=1. The default
+    /// is 0.5.
+    ///
+    /// Each harmony voice multiplies this value by its entry in
+    /// [`HarmonyConfig::voice_gains`]. If `stereo_output` is `true`, the
+    /// stereo pan gains include this product. If `stereo_output` is `false`,
+    /// this product scales each harmony voice directly. It does not scale the
+    /// lead voice.
     pub harmony_gain: f32,
     /// The modulation depth, 0..=24, without a unit. The default is 0 (off).
     ///
@@ -563,6 +581,21 @@ fn deserialize_latency_mode<'de, D: serde::Deserializer<'de>>(
     Ok(Option::<LatencyMode>::deserialize(deserializer)?.unwrap_or_default())
 }
 
+/// The default linear gain of the lead voice in Harmony mode.
+#[cfg(all(feature = "wasm", target_arch = "wasm32"))]
+fn default_lead_gain() -> f32 {
+    1.0
+}
+
+/// Decodes an optional lead gain and maps `undefined` to 1.0.
+#[cfg(all(feature = "wasm", target_arch = "wasm32"))]
+fn deserialize_lead_gain<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<f32, D::Error> {
+    use serde::Deserialize;
+    Ok(Option::<f32>::deserialize(deserializer)?.unwrap_or_else(default_lead_gain))
+}
+
 impl Default for ResynthesisConfig {
     fn default() -> Self {
         Self {
@@ -577,6 +610,7 @@ impl Default for ResynthesisConfig {
             choir_spread_percent: 100.0,
             stereo_output: false,
             harmony: HarmonyConfig::default(),
+            lead_gain: 1.0,
             harmony_gain: 0.5,
             harmonic_modulation: 0.0,
             dry_mix: 0.0,
@@ -608,11 +642,17 @@ impl ResynthesisConfig {
         validate_choir_detune(self.choir_detune)?;
         validate_choir_delay(self.choir_delay)?;
         validate_choir_spread_percent(self.choir_spread_percent)?;
+        validate_lead_gain(self.lead_gain)?;
         validate_harmony_gain(self.harmony_gain)?;
         validate_harmonic_modulation(self.harmonic_modulation)?;
         validate_dry_mix(self.dry_mix)?;
         validate_choir_voices(self.choir_voices)
     }
+}
+
+/// Checks the range of the linear gain of the lead voice in Harmony mode.
+fn validate_lead_gain(lead_gain: f32) -> Result<(), Error> {
+    check_range("resynthesis.lead_gain", lead_gain, 0.0, 1.0)
 }
 
 /// Checks the range of the global pitch multiplier.
@@ -754,6 +794,13 @@ pub struct ResynthesisConfigPatch {
         tsify(optional, type = "HarmonyConfigPatch | undefined")
     )]
     pub harmony: Option<HarmonyConfigPatch>,
+    /// The linear gain of the lead voice in Harmony mode, 0..=1.
+    #[cfg_attr(
+        all(feature = "wasm", target_arch = "wasm32"),
+        serde(skip_serializing_if = "Option::is_none"),
+        tsify(optional, type = "number | undefined")
+    )]
+    pub lead_gain: Option<f32>,
     /// The linear gain of the four harmony voices, 0..=1.
     #[cfg_attr(
         all(feature = "wasm", target_arch = "wasm32"),
@@ -805,6 +852,9 @@ impl ResynthesisConfigPatch {
         }
         if let Some(choir_spread_percent) = self.choir_spread_percent {
             validate_choir_spread_percent(choir_spread_percent)?;
+        }
+        if let Some(lead_gain) = self.lead_gain {
+            validate_lead_gain(lead_gain)?;
         }
         if let Some(harmony_gain) = self.harmony_gain {
             validate_harmony_gain(harmony_gain)?;
@@ -873,6 +923,9 @@ impl ResynthesisConfigPatch {
         }
         if let Some(stereo_output) = self.stereo_output {
             config.stereo_output = stereo_output;
+        }
+        if let Some(lead_gain) = self.lead_gain {
+            config.lead_gain = lead_gain;
         }
         if let Some(harmony_gain) = self.harmony_gain {
             config.harmony_gain = harmony_gain;
@@ -1071,10 +1124,12 @@ pub(crate) struct Resynthesis {
     /// The Q14 left and right gains of the choir voices. The code reads them
     /// only if the stereo pan is enabled.
     pan: [[Q14; 2]; 16],
-    /// If stereo pan is off, the Q14 linear gain of the harmony voices.
-    harmony_gain: Q14,
-    /// The Q14 pan gains of the harmony voices. They include the configured
-    /// harmony level.
+    /// The Q14 linear gain of the lead voice in Harmony mode.
+    lead_gain: Q14,
+    /// If stereo pan is off, the Q14 linear gain of each harmony voice.
+    harmony_voice_gain: [Q14; HARMONY_VOICES],
+    /// The Q14 pan gains of the harmony voices. They include the master
+    /// harmony gain, the voice gain and the mute.
     harmony_pan: [[Q14; 2]; HARMONY_VOICES],
     /// The last Q14 target ratios from the harmony controller.
     harmony_ratios: [Q14; HARMONY_VOICES],
@@ -1086,7 +1141,8 @@ pub(crate) struct Resynthesis {
     /// telemetry reads them.
     voice_ratios: [Q14; HARMONY_VOICES + 1],
     /// The signed history frame that the formant model used for the last
-    /// frame. The audio path sets it, and only the formant envelope reads it.
+    /// frame. The audio path sets it from the lead reader. All Harmony voices
+    /// and the formant envelope read it.
     formant_position: i32,
     /// Two cascaded anti-alias filter sections. If the shift is not upward,
     /// they have coefficients of 1.0 and zero.
@@ -1190,9 +1246,9 @@ pub(crate) struct Resynthesis {
     /// The Q14 weight of new drift, from the choir detune and the drift
     /// decay.
     drift_amount: Q14,
-    /// The previous Q14 synthesized output for each channel. The glottal
+    /// The previous Q14 synthesized output for each voice slot. The glottal
     /// envelope uses it.
-    previous_output: [Q14; 2],
+    previous_output: [Q14; HARMONY_VOICES + 1],
 }
 
 impl Resynthesis {
@@ -1212,7 +1268,12 @@ impl Resynthesis {
                     value
                 })
             },
-            formant: Formant::new(rate, config.formant),
+            formant: Formant::new(
+                rate,
+                config.formant,
+                config.harmony.voice_formant_width,
+                config.harmony.voice_formant_stretch,
+            ),
             harmony: HarmonyState::new(rate, config.harmony),
             scale: CorrectionTable::new(rate, config.correction.notes),
             filtered: prepare_history(Q14::ZERO),
@@ -1229,7 +1290,8 @@ impl Resynthesis {
             drift: [Q14::ZERO; 16],
             drift_ratio: [Q14::ONE; 16],
             pan: [[Q14::ONE; 2]; 16],
-            harmony_gain: Q14::ZERO,
+            lead_gain: Q14::ONE,
+            harmony_voice_gain: [Q14::ZERO; HARMONY_VOICES],
             harmony_pan: [[Q14::ZERO; 2]; HARMONY_VOICES],
             harmony_ratios: [Q14::ONE; HARMONY_VOICES],
             harmony_gains: [Q12::ZERO; HARMONY_VOICES],
@@ -1298,7 +1360,7 @@ impl Resynthesis {
             control_counter: CONTROL_DUE,
             drift_decay: Q14::ZERO,
             drift_amount: Q14::ZERO,
-            previous_output: [Q14::ZERO; 2],
+            previous_output: [Q14::ZERO; HARMONY_VOICES + 1],
         };
         result
             .scale
@@ -1416,23 +1478,34 @@ impl Resynthesis {
         }
     }
 
-    /// Quantizes the harmony gain and calculates the stereo pan gains for the
+    /// Quantizes the linear gain of the lead voice in Harmony mode
+    /// unconditionally.
+    fn configure_lead_gain(&mut self) {
+        self.lead_gain = Q14::from_f64(f64::from(self.config.lead_gain));
+    }
+
+    /// Quantizes the voice gains and calculates the stereo pan gains for the
     /// harmony voices unconditionally.
     ///
-    /// The stereo pan gains include the harmony gain. The mono harmony path
-    /// uses a separate Q14 gain.
+    /// Each stereo pan gain includes the master harmony gain, the voice gain
+    /// and the mute. The mono harmony path uses a separate Q14 gain for each
+    /// voice.
     fn configure_harmony_gain(&mut self) {
-        self.harmony_gain = Q14::from_f64(self.config.harmony_gain as f64);
-        for (voice, fraction) in [0.3333333333333333, 0.6666666666666666, 0.0, 1.0]
-            .into_iter()
-            .enumerate()
-        {
-            let angle: f64 = 1.57079632713 * fraction;
-            let gain = self.config.harmony_gain as f64;
-            self.harmony_pan[voice] = [
-                Q14::from_f64(gain * angle.cos()),
-                Q14::from_f64(gain * angle.sin()),
-            ];
+        for voice in 0..HARMONY_VOICES {
+            if self.config.harmony.voice_mutes[voice] {
+                self.harmony_voice_gain[voice] = Q14::ZERO;
+                self.harmony_pan[voice] = [Q14::ZERO; 2];
+            } else {
+                let gain = f64::from(self.config.harmony_gain)
+                    * f64::from(self.config.harmony.voice_gains[voice]);
+                self.harmony_voice_gain[voice] = Q14::from_f64(gain);
+                let fraction = (f64::from(self.config.harmony.voice_pans[voice]) + 1.0) * 0.5;
+                let angle: f64 = 1.57079632713 * fraction;
+                self.harmony_pan[voice] = [
+                    Q14::from_f64(gain * angle.cos()),
+                    Q14::from_f64(gain * angle.sin()),
+                ];
+            }
         }
     }
 
@@ -1449,6 +1522,7 @@ impl Resynthesis {
         self.configure_vibrato_preserve();
         self.configure_choir_drift();
         self.configure_choir_pan();
+        self.configure_lead_gain();
         self.configure_harmony_gain();
     }
 
@@ -1537,8 +1611,15 @@ impl Resynthesis {
         } else if old.pitch.threshold != config.pitch.threshold {
             self.pitch.set_threshold(config.pitch.threshold);
         }
-        if old.formant != config.formant {
-            self.formant.set_config(config.formant);
+        if old.formant != config.formant
+            || old.harmony.voice_formant_width != config.harmony.voice_formant_width
+            || old.harmony.voice_formant_stretch != config.harmony.voice_formant_stretch
+        {
+            self.formant.set_config(
+                config.formant,
+                config.harmony.voice_formant_width,
+                config.harmony.voice_formant_stretch,
+            );
         }
         if old.harmony != config.harmony {
             self.harmony.apply_config(config.harmony);
@@ -1591,11 +1672,11 @@ impl Resynthesis {
                 self.fades[voice] = Q14::ONE;
             }
         }
-        if (old.mode == MultiVoiceMode::Choir && config.mode == MultiVoiceMode::Harmony)
-            || (!old.stereo_output && config.stereo_output && self.stereo_fade == Q14::ZERO)
-        {
-            self.formant.copy_channel_zero();
-            self.previous_output[1] = self.previous_output[0];
+        if old.mode != config.mode {
+            self.previous_output[1..].fill(Q14::ZERO);
+            for slot in 1..5 {
+                self.formant.bypass_voice(slot);
+            }
         }
         if old.choir_voices != config.choir_voices
             || old.choir_spread_percent != config.choir_spread_percent
@@ -1605,7 +1686,14 @@ impl Resynthesis {
         if old.choir_detune != config.choir_detune {
             self.configure_choir_drift();
         }
-        if old.harmony_gain != config.harmony_gain {
+        if old.lead_gain != config.lead_gain {
+            self.configure_lead_gain();
+        }
+        if old.harmony_gain != config.harmony_gain
+            || old.harmony.voice_gains != config.harmony.voice_gains
+            || old.harmony.voice_pans != config.harmony.voice_pans
+            || old.harmony.voice_mutes != config.harmony.voice_mutes
+        {
             self.configure_harmony_gain();
         }
         if old.harmonic_modulation != config.harmonic_modulation {
@@ -1860,7 +1948,7 @@ impl Resynthesis {
         self.harmony.reset();
         clear_dirty_ring(self.overlap.as_mut_slice(), written, Q14::ZERO);
         self.overlap_index = 0;
-        self.previous_output = [Q14::ZERO; 2];
+        self.previous_output = [Q14::ZERO; HARMONY_VOICES + 1];
         for filter in &mut self.post {
             filter.reset();
         }
@@ -2358,9 +2446,14 @@ impl Resynthesis {
         self.step_reader(voice, ratio, bounds)
     }
 
-    /// Returns `true` if harmony `voice` adds zero to the two stereo channels.
+    /// Returns `true` if the lead or a harmony voice in `slot` adds zero to
+    /// the two stereo channels.
     #[inline]
-    fn is_harmony_voice_silent(&self, voice: usize, stereo_fade: Q14) -> bool {
+    fn is_harmony_slot_silent(&self, slot: usize, stereo_fade: Q14) -> bool {
+        if slot == 0 {
+            return self.lead_gain == Q14::ZERO;
+        }
+        let voice = slot - 1;
         if self.harmony_gains[voice] == Q12::ZERO {
             return true;
         }
@@ -2369,9 +2462,31 @@ impl Resynthesis {
         if stereo_fade == Q14::ONE {
             pan_zero
         } else if stereo_fade == Q14::ZERO {
-            self.harmony_gain == Q14::ZERO
+            self.harmony_voice_gain[voice] == Q14::ZERO
         } else {
-            self.harmony_gain == Q14::ZERO && pan_zero
+            self.harmony_voice_gain[voice] == Q14::ZERO && pan_zero
+        }
+    }
+
+    /// Reads the formant source of one harmony slot with its reader crossfade.
+    ///
+    /// `position` and `fade` are the reader position and its crossfade weight.
+    /// A tap that is not yet ready for synthesis adds zero.
+    #[inline]
+    fn read_formant_source(&self, slot: usize, position: Q14, fade: Q14) -> Q14 {
+        let read = |position: Q14| {
+            let (sample, center) = history::interpolation(&self.filtered, position);
+            if self.filtered_tap_ready(center, true) {
+                sample
+            } else {
+                Q14::ZERO
+            }
+        };
+        let value = read(position);
+        if fade < Q14::ONE {
+            value.mul(fade) + read(self.old_positions[slot]).mul(Q14::ONE - fade)
+        } else {
+            value
         }
     }
 
@@ -2428,7 +2543,7 @@ impl Resynthesis {
             };
         if prev == Q14::ZERO && next > Q14::ZERO {
             self.formant.reset_synthesis();
-            self.previous_output = [Q14::ZERO; 2];
+            self.previous_output.fill(Q14::ZERO);
         }
         self.formant_fade = next;
         next
@@ -2508,16 +2623,16 @@ impl Resynthesis {
     }
 
     /// Applies the glottal envelope to `sample` and updates `previous_output`
-    /// for `channel`.
+    /// for `slot`.
     ///
-    /// `channel` must be `0` or `1`.
+    /// `slot` must be less than `HARMONY_VOICES + 1`.
     #[inline]
-    fn apply_glottal(&mut self, channel: usize, sample: Q14) -> Q14 {
+    fn apply_glottal(&mut self, slot: usize, sample: Q14) -> Q14 {
         let output = Q14::from_bits(
             self.formant
-                .model_glottal(sample.to_bits(), self.previous_output[channel].to_bits()),
+                .model_glottal(sample.to_bits(), self.previous_output[slot].to_bits()),
         );
-        self.previous_output[channel] = output;
+        self.previous_output[slot] = output;
         output
     }
 
@@ -2810,7 +2925,7 @@ impl Resynthesis {
         let dry_delay = latency_frames(self.config.latency_mode) as i32;
         let dry = self.raw[ring(write as i32 - dry_delay)];
         let mut mix = [Q14::ZERO; 2];
-        let mut mono = stereo_fade == Q14::ZERO;
+        let mono = stereo_fade == Q14::ZERO;
         let mut final_ratio = Q14::ONE;
         if self.config.mode == MultiVoiceMode::Choir {
             let voice_count = self.config.choir_voices as usize;
@@ -2931,52 +3046,13 @@ impl Resynthesis {
                 }
                 slot_positions[slot] = position;
                 slot_fades[slot] = fade;
-                // If the voice adds zero to the two channels, do not read the
-                // audio history.
-                if slot > 0 && self.is_harmony_voice_silent(slot - 1, stereo_fade) {
-                    if self.filtered_valid < FILTERED_SETTLED {
-                        let center = history::center(position);
-                        raw_ready &= self.filtered_tap_ready(center, false);
-                        lpc_ready &= self.filtered_tap_ready(center, true);
-                        if fade < Q14::ONE {
-                            let old_center = history::center(self.old_positions[slot]);
-                            raw_ready &= self.filtered_tap_ready(old_center, false);
-                            lpc_ready &= self.filtered_tap_ready(old_center, true);
-                        }
-                    }
-                    continue;
-                }
-                let (mut value, center) = history::interpolation(&self.filtered, position);
+                let center = history::center(position);
                 raw_ready &= self.filtered_tap_ready(center, false);
                 lpc_ready &= self.filtered_tap_ready(center, true);
                 if fade < Q14::ONE {
-                    let (old, old_center) =
-                        history::interpolation(&self.filtered, self.old_positions[slot]);
-                    value = value.mul(fade) + old.mul(Q14::ONE - fade);
+                    let old_center = history::center(self.old_positions[slot]);
                     raw_ready &= self.filtered_tap_ready(old_center, false);
                     lpc_ready &= self.filtered_tap_ready(old_center, true);
-                }
-                if mono {
-                    if slot > 0 {
-                        value = value.mul(self.harmony_gains[slot - 1]);
-                        value = value.mul(self.harmony_gain);
-                    }
-                    mix[0] = mix[0] + value;
-                } else {
-                    let panned = if slot > 0 {
-                        value = value.mul(self.harmony_gains[slot - 1]);
-                        apply_harmony_pan(
-                            value,
-                            self.harmony_gain,
-                            self.harmony_pan[slot - 1],
-                            stereo_fade,
-                        )
-                    } else {
-                        [value, value]
-                    };
-                    for (channel, sum) in mix.iter_mut().enumerate() {
-                        *sum = *sum + panned[channel];
-                    }
                 }
             }
             let steady_off = self.formant_fade == Q14::ZERO && raw_ready;
@@ -2984,162 +3060,85 @@ impl Resynthesis {
                 && self.lookahead_raw == 0
                 && self.formant_fade == Q14::ONE
                 && lpc_ready;
-            if steady_on {
-                self.formant_position =
-                    (self.positions[0].to_bits() >> 14) - self.formant_offset_frames();
-                // If Choir changed only channel zero before a switch to
-                // Harmony, synthesize the two channels until their histories
-                // are equal.
-                if mono
-                    && self.formant.histories_match()
-                    && self.previous_output[0] == self.previous_output[1]
-                {
-                    let value = Q14::from_bits(self.formant.forward_mono(
-                        mix[0].to_bits(),
+            // The Q14 weight of the formant synthesis in this frame.
+            let formant_fade = if steady_off {
+                Q14::ZERO
+            } else if steady_on {
+                Q14::ONE
+            } else {
+                self.step_formant_fade(lpc_ready, bounds.1)
+            };
+            let synthesize = formant_fade > Q14::ZERO;
+            let frame_noise = if synthesize {
+                // Use the model at the lead position for all voices. A reader
+                // with a high ratio jumps back in each period. If its model
+                // also jumps back, the filter can be unstable.
+                let lead_center = history::center(slot_positions[0]);
+                if self.filtered_tap_ready(lead_center, true) {
+                    self.formant_position = lead_center - self.formant_offset_frames();
+                }
+                self.formant.prepare_noise(numeric)
+            } else {
+                None
+            };
+            for slot in 0..5 {
+                // If the voice adds zero to the two channels, skip its
+                // interpolation and synthesis.
+                if self.is_harmony_slot_silent(slot, stereo_fade) {
+                    if synthesize {
+                        self.formant.bypass_voice(slot);
+                        self.previous_output[slot] = Q14::ZERO;
+                    }
+                    continue;
+                }
+                let position = slot_positions[slot];
+                let fade = slot_fades[slot];
+                let mut value = Q14::ZERO;
+                if synthesize {
+                    let source = self.read_formant_source(slot, position, fade);
+                    let output = Q14::from_bits(self.formant.forward_voice(
+                        slot,
+                        source.to_bits(),
                         self.formant_position,
-                        numeric,
+                        frame_noise,
                     ));
-                    let value = self.apply_glottal(0, value);
-                    self.previous_output[1] = value;
-                    mix[0] = value;
-                } else {
-                    if mono {
-                        mix[1] = mix[0];
-                    }
-                    mix = self
-                        .formant
-                        .forward_stereo(mix.map(Q14::to_bits), self.formant_position, numeric)
-                        .map(Q14::from_bits);
-                    for (channel, value) in mix.iter_mut().enumerate() {
-                        *value = self.apply_glottal(channel, *value);
-                    }
-                    mono = mono && mix[0] == mix[1];
+                    value = self.apply_glottal(slot, output);
                 }
-            } else if !steady_off {
-                let mut raw_mix = [Q14::ZERO; 2];
-                for slot in 0..5 {
-                    if slot > 0 && self.is_harmony_voice_silent(slot - 1, stereo_fade) {
-                        continue;
-                    }
-                    let mut value = self.interpolate_raw_filtered(slot_positions[slot]);
-                    let fade = slot_fades[slot];
+                if !steady_on {
+                    let mut raw = if steady_off {
+                        history::interpolation(&self.filtered, position).0
+                    } else {
+                        self.interpolate_raw_filtered(position)
+                    };
                     if fade < Q14::ONE {
-                        let old = self.interpolate_raw_filtered(self.old_positions[slot]);
-                        value = value.mul(fade) + old.mul(Q14::ONE - fade);
-                    }
-                    if mono {
-                        if slot > 0 {
-                            value = value.mul(self.harmony_gains[slot - 1]);
-                            value = value.mul(self.harmony_gain);
-                        }
-                        raw_mix[0] = raw_mix[0] + value;
-                    } else {
-                        let panned = if slot > 0 {
-                            value = value.mul(self.harmony_gains[slot - 1]);
-                            apply_harmony_pan(
-                                value,
-                                self.harmony_gain,
-                                self.harmony_pan[slot - 1],
-                                stereo_fade,
-                            )
+                        let old_position = self.old_positions[slot];
+                        let old = if steady_off {
+                            history::interpolation(&self.filtered, old_position).0
                         } else {
-                            [value, value]
+                            self.interpolate_raw_filtered(old_position)
                         };
-                        for (channel, sum) in raw_mix.iter_mut().enumerate() {
-                            *sum = *sum + panned[channel];
-                        }
+                        raw = raw.mul(fade) + old.mul(Q14::ONE - fade);
                     }
+                    value = if synthesize {
+                        raw.mul(Q14::ONE - formant_fade) + value.mul(formant_fade)
+                    } else {
+                        raw
+                    };
                 }
-                let fade = self.step_formant_fade(lpc_ready, bounds.1);
-                if fade > Q14::ZERO {
-                    let lead_center = self.positions[0].to_bits() >> 14;
-                    if lpc_ready {
-                        self.formant_position = lead_center - self.formant_offset_frames();
-                    } else {
-                        if self.filtered_tap_ready(history::center(self.positions[0]), true) {
-                            self.formant_position = lead_center - self.formant_offset_frames();
-                        }
-                        mix = [Q14::ZERO; 2];
-                        for slot in 0..5 {
-                            if slot > 0 && self.is_harmony_voice_silent(slot - 1, stereo_fade) {
-                                continue;
-                            }
-                            let (new_val, new_c) =
-                                history::interpolation(&self.filtered, slot_positions[slot]);
-                            let new_part = if self.filtered_tap_ready(new_c, true) {
-                                new_val
-                            } else {
-                                Q14::ZERO
-                            };
-                            let vfade = slot_fades[slot];
-                            let mut value = if vfade < Q14::ONE {
-                                let (old_val, old_c) = history::interpolation(
-                                    &self.filtered,
-                                    self.old_positions[slot],
-                                );
-                                let old_part = if self.filtered_tap_ready(old_c, true) {
-                                    old_val
-                                } else {
-                                    Q14::ZERO
-                                };
-                                new_part.mul(vfade) + old_part.mul(Q14::ONE - vfade)
-                            } else {
-                                new_part
-                            };
-                            if mono {
-                                if slot > 0 {
-                                    value = value.mul(self.harmony_gains[slot - 1]);
-                                    value = value.mul(self.harmony_gain);
-                                }
-                                mix[0] = mix[0] + value;
-                            } else {
-                                let panned = if slot > 0 {
-                                    value = value.mul(self.harmony_gains[slot - 1]);
-                                    apply_harmony_pan(
-                                        value,
-                                        self.harmony_gain,
-                                        self.harmony_pan[slot - 1],
-                                        stereo_fade,
-                                    )
-                                } else {
-                                    [value, value]
-                                };
-                                for (channel, sum) in mix.iter_mut().enumerate() {
-                                    *sum = *sum + panned[channel];
-                                }
-                            }
-                        }
-                    }
-                    if mono
-                        && self.formant.histories_match()
-                        && self.previous_output[0] == self.previous_output[1]
-                    {
-                        let value = Q14::from_bits(self.formant.forward_mono(
-                            mix[0].to_bits(),
-                            self.formant_position,
-                            numeric,
-                        ));
-                        let value = self.apply_glottal(0, value);
-                        self.previous_output[1] = value;
-                        mix[0] = raw_mix[0].mul(Q14::ONE - fade) + value.mul(fade);
-                    } else {
-                        if mono {
-                            mix[1] = mix[0];
-                            raw_mix[1] = raw_mix[0];
-                        }
-                        let mut lpc_mix = self
-                            .formant
-                            .forward_stereo(mix.map(Q14::to_bits), self.formant_position, numeric)
-                            .map(Q14::from_bits);
-                        for (channel, value) in lpc_mix.iter_mut().enumerate() {
-                            *value = self.apply_glottal(channel, *value);
-                            mix[channel] =
-                                raw_mix[channel].mul(Q14::ONE - fade) + (*value).mul(fade);
-                        }
-                        mono = mono && mix[0] == mix[1];
-                    }
+                let panned = if slot == 0 {
+                    [value.mul(self.lead_gain); 2]
                 } else {
-                    mix = raw_mix;
+                    let voice = slot - 1;
+                    apply_harmony_pan(
+                        value.mul(self.harmony_gains[voice]),
+                        self.harmony_voice_gain[voice],
+                        self.harmony_pan[voice],
+                        stereo_fade,
+                    )
+                };
+                mix[0] = mix[0] + panned[0];
+                if !mono {
+                    mix[1] = mix[1] + panned[1];
                 }
             }
         }

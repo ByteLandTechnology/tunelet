@@ -97,13 +97,11 @@ pub(super) fn center(position: Q14) -> i32 {
 ///
 /// The result has two parts: the Q14 sample and the integer center frame
 /// without wrap. The formant model uses this center for alignment. To find
-/// the center, the function adds a half frame to a positive position. For
-/// other positions, it subtracts a half frame.
+/// the center, [`center`] rounds to the nearest integer frame.
 ///
-/// Then it truncates the result toward zero. The fraction that is left is
-/// relative to that center. The taps wrap through the history, but the
-/// returned center does not. Coordinate offsets wrap at 32 bits. Sample
-/// products use `i64` arithmetic and clamp to `i32`.
+/// The fraction that is left is relative to that center. The taps wrap
+/// through the history, but the returned center does not. Coordinate offsets
+/// wrap at 32 bits. Sample products use `i64` arithmetic and clamp to `i32`.
 pub(super) fn interpolation(buffer: &[Q14; HISTORY], position: Q14) -> (Q14, i32) {
     let bits = position.to_bits();
     let center = center(position);
