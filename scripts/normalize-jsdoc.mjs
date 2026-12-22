@@ -172,7 +172,10 @@ const EXACT_REPLACEMENTS = [
   ["`pitch_ratio`", "`pitchRatio`"],
   ["`flex_tune`", "`flexTune`"],
   ["`midi_channel_map`", "`midiChannelMap`"],
-  ["`midi_base_channel..=midi_base_channel + 3`", "`midiBaseChannel..=midiBaseChannel + 3`"],
+  [
+    "`midi_base_channel..=midi_base_channel + 3`",
+    "`midiBaseChannel..=midiBaseChannel + 3`",
+  ],
   ["`c - midi_base_channel`", "`c - midiBaseChannel`"],
   ["`midi_base_channel + n`", "`midiBaseChannel + n`"],
   ["`midi_base_channel`", "`midiBaseChannel`"],
@@ -342,7 +345,9 @@ function normalizeBlock(block, filePath) {
 
   const rebuiltLines = normalized
     .split("\n")
-    .map((line) => (line.length === 0 ? `${starPrefix}*` : `${starPrefix}* ${line}`));
+    .map((line) =>
+      line.length === 0 ? `${starPrefix}*` : `${starPrefix}* ${line}`,
+    );
 
   return [`/**`, ...rebuiltLines, `${starPrefix}*/`].join("\n");
 }

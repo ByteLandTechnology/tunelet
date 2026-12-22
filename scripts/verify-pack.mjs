@@ -349,7 +349,7 @@ function verifyInstalledFiles(installedDir) {
   assert.deepEqual(wasmReferenceDirectives, [DISPOSABLE_LIB_REFERENCE]);
   assert.ok(
     normalizedWasmDts.startsWith(`${DISPOSABLE_LIB_REFERENCE}\n`),
-    "pkg/tunelet.d.ts must start with /// <reference lib=\"esnext.disposable\" />",
+    'pkg/tunelet.d.ts must start with /// <reference lib="esnext.disposable" />',
   );
   assert.match(wasmDts, /\[Symbol\.dispose\]\(\): void;/);
   assert.match(wasmDts, /humanize\?: number \| undefined;/);
@@ -427,23 +427,23 @@ function verifyRuntimeImport(consumerDir, installedDir, packageName) {
       "const require = createRequire(import.meta.url);",
       "",
       "const rootResolved = import.meta.resolve(packageName);",
-      "const wasmJsResolved = import.meta.resolve(`${packageName}/wasm`);",
-      "const pkgWasmResolved = import.meta.resolve(`${packageName}/pkg/tunelet_bg.wasm`);",
-      "const shortWasmResolved = import.meta.resolve(`${packageName}/tunelet_bg.wasm`);",
-      'assert.match(rootResolved, /\\/dist\\/node\\.js$/);',
-      'assert.match(wasmJsResolved, /\\/pkg\\/tunelet\\.js$/);',
-      'assert.match(pkgWasmResolved, /^file:.*\\/pkg\\/tunelet_bg\\.wasm$/);',
+      'const wasmJsResolved = import.meta.resolve(packageName + "/wasm");',
+      'const pkgWasmResolved = import.meta.resolve(packageName + "/pkg/tunelet_bg.wasm");',
+      'const shortWasmResolved = import.meta.resolve(packageName + "/tunelet_bg.wasm");',
+      "assert.match(rootResolved, /\\/dist\\/node\\.js$/);",
+      "assert.match(wasmJsResolved, /\\/pkg\\/tunelet\\.js$/);",
+      "assert.match(pkgWasmResolved, /^file:.*\\/pkg\\/tunelet_bg\\.wasm$/);",
       "assert.equal(shortWasmResolved, pkgWasmResolved);",
       "const wasmFilePath = fileURLToPath(pkgWasmResolved);",
       "assert.ok(fs.statSync(wasmFilePath).isFile());",
-      "assert.equal(require.resolve(`${packageName}/pkg/tunelet_bg.wasm`), wasmFilePath);",
-      "assert.equal(require.resolve(`${packageName}/tunelet_bg.wasm`), wasmFilePath);",
+      'assert.equal(require.resolve(packageName + "/pkg/tunelet_bg.wasm"), wasmFilePath);',
+      'assert.equal(require.resolve(packageName + "/tunelet_bg.wasm"), wasmFilePath);',
       "assert.match(require.resolve(packageName), /dist[\\\\/]node\\.js$/);",
       "",
       "const rootModule = await import(packageName);",
-      "const indexModule = await import(pathToFileURL(`${installedDir}/dist/index.js`).href);",
-      "const browserModule = await import(pathToFileURL(`${installedDir}/dist/browser.js`).href);",
-      "const wasmModule = await import(`${packageName}/wasm`);",
+      'const indexModule = await import(pathToFileURL(installedDir + "/dist/index.js").href);',
+      'const browserModule = await import(pathToFileURL(installedDir + "/dist/browser.js").href);',
+      'const wasmModule = await import(packageName + "/wasm");',
       "",
       "assert.deepEqual(Object.keys(rootModule).sort(), Object.keys(indexModule).sort());",
       "assert.deepEqual(Object.keys(rootModule).sort(), Object.keys(browserModule).sort());",
@@ -526,8 +526,8 @@ function verifyRuntimeImport(consumerDir, installedDir, packageName) {
       '  assert.equal(processor.config().resynthesis.harmony.midiChannelMap, "baseWindow");',
       "  assert.equal(processor.config().resynthesis.harmony.midiBaseChannel, 0);",
       "  assert.equal(processor.config().resynthesis.harmony.pitchBendSemitones, 2);",
-      "  assert.equal(typeof processor.controlActivity().choirVoices, \"boolean\");",
-      "  assert.equal(typeof processor.controlActivity().harmonyPitchBendSemitones, \"boolean\");",
+      '  assert.equal(typeof processor.controlActivity().choirVoices, "boolean");',
+      '  assert.equal(typeof processor.controlActivity().harmonyPitchBendSemitones, "boolean");',
       "  const initialTelemetry = processor.telemetry();",
       "  assert.ok(initialTelemetry.voiceRatios instanceof Float32Array);",
       "  assert.ok(initialTelemetry.voiceGains instanceof Float32Array);",
@@ -798,7 +798,7 @@ function verifyRuntimeImport(consumerDir, installedDir, packageName) {
       "  assert.throws(",
       "    () => processor.setConfig({}),",
       "    (err) =>",
-      '      err instanceof Error &&',
+      "      err instanceof Error &&",
       '      err.message.includes("ProcessorConfig") &&',
       '      !err.message.includes("tunelet::"),',
       "  );",
@@ -1019,7 +1019,7 @@ function verifyRuntimeImport(consumerDir, installedDir, packageName) {
       "  const reboundInput = views.input;",
       "  reboundInput.fill(0.25, 0, 64);",
       "  inputF32.fill(0.25, 0, 64);",
-      "  const gainEvents = [{ offset: 0, event: { type: \"outputGain\", value: 0.75 } }];",
+      '  const gainEvents = [{ offset: 0, event: { type: "outputGain", value: 0.75 } }];',
       "  f32Processor.processF32InPlace(64, gainEvents);",
       "  copiedF32Processor.processF32(",
       "    inputF32.subarray(0, 64),",
@@ -1051,7 +1051,7 @@ function verifyRuntimeImport(consumerDir, installedDir, packageName) {
       "  assert.throws(() => f32Processor.processF32InPlace(-1));",
       "  assert.throws(() => f32Processor.processF32InPlace(1.5));",
       "  assert.throws(() =>",
-      "    f32Processor.processF32InPlace(64, [{ offset: 64, event: { type: \"reset\" } }]),",
+      '    f32Processor.processF32InPlace(64, [{ offset: 64, event: { type: "reset" } }]),',
       "  );",
       "  assert.throws(",
       "    () =>",
@@ -1267,7 +1267,7 @@ function verifyRuntimeImport(consumerDir, installedDir, packageName) {
       'import { pathToFileURL } from "node:url";',
       "",
       "const installedDir = process.argv[2];",
-      "const indexModule = await import(pathToFileURL(`${installedDir}/dist/index.js`).href);",
+      'const indexModule = await import(pathToFileURL(installedDir + "/dist/index.js").href);',
       "const wasmExports = await indexModule.loadTunelet();",
       "assert.ok(wasmExports);",
       "const processor = new indexModule.Tunelet(48000, 64);",
@@ -1291,10 +1291,10 @@ function verifyRuntimeImport(consumerDir, installedDir, packageName) {
       "",
       "const packageName = process.argv[2];",
       "const installedDir = process.argv[3];",
-      "const indexModule = await import(pathToFileURL(`${installedDir}/dist/index.js`).href);",
+      'const indexModule = await import(pathToFileURL(installedDir + "/dist/index.js").href);',
       'const absentUrl = new URL("./absent-tunelet.wasm", import.meta.url).href;',
       "await assert.rejects(() => indexModule.loadTunelet(absentUrl));",
-      "const fileString = import.meta.resolve(`${packageName}/pkg/tunelet_bg.wasm`);",
+      'const fileString = import.meta.resolve(packageName + "/pkg/tunelet_bg.wasm");',
       "await indexModule.loadTunelet(fileString);",
       "assert.equal(indexModule.defaultConfig().resynthesis.harmony.voices, 4);",
     ],
@@ -1312,8 +1312,8 @@ function verifyRuntimeImport(consumerDir, installedDir, packageName) {
       'const absentUrl = new URL("./absent-tunelet.wasm", import.meta.url).href;',
       "await assert.rejects(() => rootModule.loadTunelet(absentUrl));",
       "",
-      "const fileString = import.meta.resolve(`${packageName}/pkg/tunelet_bg.wasm`);",
-      'assert.match(fileString, /^file:/);',
+      'const fileString = import.meta.resolve(packageName + "/pkg/tunelet_bg.wasm");',
+      "assert.match(fileString, /^file:/);",
       "await rootModule.loadTunelet(fileString);",
       "const processor = new rootModule.Tunelet(48000, 64);",
       "try {",
@@ -1333,7 +1333,7 @@ function verifyRuntimeImport(consumerDir, installedDir, packageName) {
       "",
       "const packageName = process.argv[2];",
       "const rootModule = await import(packageName);",
-      "const href = import.meta.resolve(`${packageName}/tunelet_bg.wasm`);",
+      'const href = import.meta.resolve(packageName + "/tunelet_bg.wasm");',
       'const crossRealmUrl = { href, protocol: "file:" };',
       "assert.equal(crossRealmUrl instanceof URL, false);",
       "await rootModule.loadTunelet(crossRealmUrl);",
@@ -1352,9 +1352,9 @@ function verifyRuntimeImport(consumerDir, installedDir, packageName) {
       "",
       "const packageName = process.argv[2];",
       "const wasmBytes = fs.readFileSync(",
-      "  fileURLToPath(import.meta.resolve(`${packageName}/pkg/tunelet_bg.wasm`)),",
+      '  fileURLToPath(import.meta.resolve(packageName + "/pkg/tunelet_bg.wasm")),',
       ");",
-      "const wasmModule = await import(`${packageName}/wasm`);",
+      'const wasmModule = await import(packageName + "/wasm");',
       "const exportsFromInit = await wasmModule.default({",
       "  module_or_path: wasmBytes,",
       "});",
@@ -1379,7 +1379,7 @@ function verifyRuntimeImport(consumerDir, installedDir, packageName) {
       "",
       "const packageName = process.argv[2];",
       "const wasmBytes = fs.readFileSync(",
-      "  fileURLToPath(import.meta.resolve(`${packageName}/tunelet_bg.wasm`)),",
+      '  fileURLToPath(import.meta.resolve(packageName + "/tunelet_bg.wasm")),',
       ");",
       "const { defaultConfig, initSync, Tunelet } = await import(packageName);",
       "assert.throws(",
@@ -1412,9 +1412,9 @@ function verifyRuntimeImport(consumerDir, installedDir, packageName) {
       "",
       "const packageName = process.argv[2];",
       "const wasmBytes = fs.readFileSync(",
-      "  fileURLToPath(import.meta.resolve(`${packageName}/pkg/tunelet_bg.wasm`)),",
+      '  fileURLToPath(import.meta.resolve(packageName + "/pkg/tunelet_bg.wasm")),',
       ");",
-      "const wasmModule = await import(`${packageName}/wasm`);",
+      'const wasmModule = await import(packageName + "/wasm");',
       "const exportsFromSync = wasmModule.initSync({ module: wasmBytes });",
       "assert.ok(exportsFromSync);",
       "const processor = new wasmModule.Tunelet(48000, 128);",
@@ -1625,27 +1625,81 @@ function verifyNormalizedJsDoc(installedDir) {
   );
 
   const fallibleSignatures = [
-    ["config", /(\/\*\*(?:(?!\*\/)[\s\S])*\*\/)\s+config\(\): ProcessorConfig;/],
-    ["controlActivity", /(\/\*\*(?:(?!\*\/)[\s\S])*\*\/)\s+controlActivity\(\): ControlActivity;/],
-    ["drainMono", /(\/\*\*(?:(?!\*\/)[\s\S])*\*\/)\s+drainMono\(audio: Int16Array\): number;/],
-    ["drain", /(\/\*\*(?:(?!\*\/)[\s\S])*\*\/)\s+drain\(left: Int16Array, right: Int16Array\): number;/],
+    [
+      "config",
+      /(\/\*\*(?:(?!\*\/)[\s\S])*\*\/)\s+config\(\): ProcessorConfig;/,
+    ],
+    [
+      "controlActivity",
+      /(\/\*\*(?:(?!\*\/)[\s\S])*\*\/)\s+controlActivity\(\): ControlActivity;/,
+    ],
+    [
+      "drainMono",
+      /(\/\*\*(?:(?!\*\/)[\s\S])*\*\/)\s+drainMono\(audio: Int16Array\): number;/,
+    ],
+    [
+      "drain",
+      /(\/\*\*(?:(?!\*\/)[\s\S])*\*\/)\s+drain\(left: Int16Array, right: Int16Array\): number;/,
+    ],
     ["feedback", /(\/\*\*(?:(?!\*\/)[\s\S])*\*\/)\s+feedback\(\): Feedback;/],
-    ["formantEnvelope", /(\/\*\*(?:(?!\*\/)[\s\S])*\*\/)\s+formantEnvelope\([^)]*\): boolean;/],
+    [
+      "formantEnvelope",
+      /(\/\*\*(?:(?!\*\/)[\s\S])*\*\/)\s+formantEnvelope\([^)]*\): boolean;/,
+    ],
     ["constructor", /(\/\*\*(?:(?!\*\/)[\s\S])*\*\/)\s+constructor\([^)]*\);/],
-    ["patchConfig", /(\/\*\*(?:(?!\*\/)[\s\S])*\*\/)\s+patchConfig\(patch: ProcessorConfigPatch\): void;/],
-    ["processMonoWithMidi", /(\/\*\*(?:(?!\*\/)[\s\S])*\*\/)\s+processMonoWithMidi\([^)]*\): void;/],
-    ["processMono", /(\/\*\*(?:(?!\*\/)[\s\S])*\*\/)\s+processMono\([^)]*\): void;/],
-    ["processWithMidi", /(\/\*\*(?:(?!\*\/)[\s\S])*\*\/)\s+processWithMidi\([^)]*\): void;/],
+    [
+      "patchConfig",
+      /(\/\*\*(?:(?!\*\/)[\s\S])*\*\/)\s+patchConfig\(patch: ProcessorConfigPatch\): void;/,
+    ],
+    [
+      "processMonoWithMidi",
+      /(\/\*\*(?:(?!\*\/)[\s\S])*\*\/)\s+processMonoWithMidi\([^)]*\): void;/,
+    ],
+    [
+      "processMono",
+      /(\/\*\*(?:(?!\*\/)[\s\S])*\*\/)\s+processMono\([^)]*\): void;/,
+    ],
+    [
+      "processWithMidi",
+      /(\/\*\*(?:(?!\*\/)[\s\S])*\*\/)\s+processWithMidi\([^)]*\): void;/,
+    ],
     ["process", /(\/\*\*(?:(?!\*\/)[\s\S])*\*\/)\s+process\([^)]*\): void;/],
-    ["setConfig", /(\/\*\*(?:(?!\*\/)[\s\S])*\*\/)\s+setConfig\(config: ProcessorConfig\): void;/],
-    ["takeFeedback", /(\/\*\*(?:(?!\*\/)[\s\S])*\*\/)\s+takeFeedback\(\): Feedback;/],
-    ["takeTelemetry", /(\/\*\*(?:(?!\*\/)[\s\S])*\*\/)\s+takeTelemetry\(\): Telemetry;/],
-    ["telemetry", /(\/\*\*(?:(?!\*\/)[\s\S])*\*\/)\s+telemetry\(\): Telemetry;/],
-    ["defaultConfig", /(\/\*\*(?:(?!\*\/)[\s\S])*\*\/)\s+export function defaultConfig\(\): ProcessorConfig;/],
-    ["noteMaskFromKeyScale", /(\/\*\*(?:(?!\*\/)[\s\S])*\*\/)\s+export function noteMaskFromKeyScale\(key: PitchClass, scale: CorrectionScale\): NoteMask;/],
-    ["presetConfig", /(\/\*\*(?:(?!\*\/)[\s\S])*\*\/)\s+export function presetConfig\(preset: Preset\): ProcessorConfig;/],
-    ["ratioToSemitones", /(\/\*\*(?:(?!\*\/)[\s\S])*\*\/)\s+export function ratioToSemitones\(ratio: number\): number;/],
-    ["semitonesToRatio", /(\/\*\*(?:(?!\*\/)[\s\S])*\*\/)\s+export function semitonesToRatio\(semitones: number\): number;/],
+    [
+      "setConfig",
+      /(\/\*\*(?:(?!\*\/)[\s\S])*\*\/)\s+setConfig\(config: ProcessorConfig\): void;/,
+    ],
+    [
+      "takeFeedback",
+      /(\/\*\*(?:(?!\*\/)[\s\S])*\*\/)\s+takeFeedback\(\): Feedback;/,
+    ],
+    [
+      "takeTelemetry",
+      /(\/\*\*(?:(?!\*\/)[\s\S])*\*\/)\s+takeTelemetry\(\): Telemetry;/,
+    ],
+    [
+      "telemetry",
+      /(\/\*\*(?:(?!\*\/)[\s\S])*\*\/)\s+telemetry\(\): Telemetry;/,
+    ],
+    [
+      "defaultConfig",
+      /(\/\*\*(?:(?!\*\/)[\s\S])*\*\/)\s+export function defaultConfig\(\): ProcessorConfig;/,
+    ],
+    [
+      "noteMaskFromKeyScale",
+      /(\/\*\*(?:(?!\*\/)[\s\S])*\*\/)\s+export function noteMaskFromKeyScale\(key: PitchClass, scale: CorrectionScale\): NoteMask;/,
+    ],
+    [
+      "presetConfig",
+      /(\/\*\*(?:(?!\*\/)[\s\S])*\*\/)\s+export function presetConfig\(preset: Preset\): ProcessorConfig;/,
+    ],
+    [
+      "ratioToSemitones",
+      /(\/\*\*(?:(?!\*\/)[\s\S])*\*\/)\s+export function ratioToSemitones\(ratio: number\): number;/,
+    ],
+    [
+      "semitonesToRatio",
+      /(\/\*\*(?:(?!\*\/)[\s\S])*\*\/)\s+export function semitonesToRatio\(semitones: number\): number;/,
+    ],
   ];
   for (const [label, pattern] of fallibleSignatures) {
     const doc = extractMemberJsDoc(dts, pattern, label);
@@ -1656,7 +1710,10 @@ function verifyNormalizedJsDoc(installedDir) {
     /(\/\*\*(?:(?!\*\/)[\s\S])*\*\/)\s+export interface ControlActivity \{([\s\S]*?)\n\}/.exec(
       dts,
     );
-  assert.ok(controlActivityInterfaceMatch, "Expected ControlActivity interface");
+  assert.ok(
+    controlActivityInterfaceMatch,
+    "Expected ControlActivity interface",
+  );
   const controlActivityDoc = extractJsDocBlocks(
     controlActivityInterfaceMatch[1],
   )[0].replace(/\s+/g, " ");
@@ -1664,7 +1721,9 @@ function verifyNormalizedJsDoc(installedDir) {
   assert.ok(controlActivityDoc.includes("`Tunelet.controlActivity`"));
   assert.ok(controlActivityDoc.includes("channel map"));
   assert.ok(
-    controlActivityInterfaceMatch[2].includes("`ResynthesisConfig.choirVoices`"),
+    controlActivityInterfaceMatch[2].includes(
+      "`ResynthesisConfig.choirVoices`",
+    ),
   );
   assert.ok(
     controlActivityInterfaceMatch[2].includes("`HarmonyConfig.source`"),
@@ -1673,7 +1732,9 @@ function verifyNormalizedJsDoc(installedDir) {
     controlActivityInterfaceMatch[2].includes("`HarmonyConfig.midiChannelMap`"),
   );
   assert.ok(
-    controlActivityInterfaceMatch[2].includes("`HarmonyConfig.midiBaseChannel`"),
+    controlActivityInterfaceMatch[2].includes(
+      "`HarmonyConfig.midiBaseChannel`",
+    ),
   );
   assert.ok(
     controlActivityInterfaceMatch[2].includes("`ReverbConfig.brightnessHz`"),
@@ -1832,17 +1893,17 @@ async function verifyHttpLoaders(consumerDir, installedDir, packageName) {
       'if (mode === "http-404-retry") {',
       "  const rootModule = await import(packageName);",
       "  await assert.rejects(",
-      "    () => rootModule.loadTunelet(`${baseUrl}/missing.wasm`),",
+      '    () => rootModule.loadTunelet(baseUrl + "/missing.wasm"),',
       "    /404/,",
       "  );",
-      "  const wasmExports = await rootModule.loadTunelet(`${baseUrl}/tunelet.wasm`);",
+      '  const wasmExports = await rootModule.loadTunelet(baseUrl + "/tunelet.wasm");',
       "  assert.ok(wasmExports);",
-      "  const cachedExports = await rootModule.loadTunelet(`${baseUrl}/missing.wasm`);",
+      '  const cachedExports = await rootModule.loadTunelet(baseUrl + "/missing.wasm");',
       "  assert.equal(cachedExports, wasmExports);",
       "  verifyPcmBlock(rootModule);",
       '} else if (mode === "http-response-wasm") {',
       "  const rootModule = await import(packageName);",
-      "  const response = await fetch(`${baseUrl}/tunelet.wasm`);",
+      '  const response = await fetch(baseUrl + "/tunelet.wasm");',
       "  assert.equal(response.ok, true);",
       '  assert.equal(response.headers.get("Content-Type"), "application/wasm");',
       "  const originalStreaming = WebAssembly.instantiateStreaming;",
@@ -1876,7 +1937,7 @@ async function verifyHttpLoaders(consumerDir, installedDir, packageName) {
       "  verifyPcmBlock(rootModule);",
       '} else if (mode === "http-response-octet-stream") {',
       "  const rootModule = await import(packageName);",
-      "  const response = await fetch(`${baseUrl}/octet-stream.wasm`);",
+      '  const response = await fetch(baseUrl + "/octet-stream.wasm");',
       "  assert.equal(response.ok, true);",
       '  assert.equal(response.headers.get("Content-Type"), "application/octet-stream");',
       "  const originalStreaming = WebAssembly.instantiateStreaming;",
@@ -1917,19 +1978,19 @@ async function verifyHttpLoaders(consumerDir, installedDir, packageName) {
       "  assert.match(String(warnings[0][0]), /application\\/wasm/);",
       "  verifyPcmBlock(rootModule);",
       '} else if (mode === "browser-entry-http") {',
-      "  const browserModule = await import(pathToFileURL(`${installedDir}/dist/browser.js`).href);",
-      "  const crossRealmHttpUrl = { href: `${baseUrl}/tunelet.wasm`, protocol: \"http:\" };",
+      '  const browserModule = await import(pathToFileURL(installedDir + "/dist/browser.js").href);',
+      '  const crossRealmHttpUrl = { href: baseUrl + "/tunelet.wasm", protocol: "http:" };',
       "  assert.equal(crossRealmHttpUrl instanceof URL, false);",
       "  const wasmExports = await browserModule.loadTunelet(crossRealmHttpUrl);",
       "  assert.ok(wasmExports);",
       "  verifyPcmBlock(browserModule);",
       '} else if (mode === "index-entry-http") {',
-      "  const indexModule = await import(pathToFileURL(`${installedDir}/dist/index.js`).href);",
-      "  const wasmExports = await indexModule.loadTunelet(`${baseUrl}/tunelet.wasm`);",
+      '  const indexModule = await import(pathToFileURL(installedDir + "/dist/index.js").href);',
+      '  const wasmExports = await indexModule.loadTunelet(baseUrl + "/tunelet.wasm");',
       "  assert.ok(wasmExports);",
       "  verifyPcmBlock(indexModule);",
       "} else {",
-      "  throw new Error(`Unknown HTTP loader mode: ${mode}`);",
+      '  throw new Error("Unknown HTTP loader mode: " + mode);',
       "}",
       "",
     ].join("\n"),
@@ -1960,7 +2021,13 @@ async function verifyHttpLoaders(consumerDir, installedDir, packageName) {
 }
 
 /** Run `tsc` with a strict profile configuration and zero `skipLibCheck`. */
-function runTscProfile(consumerDir, tscBin, profileName, compilerOptions, code) {
+function runTscProfile(
+  consumerDir,
+  tscBin,
+  profileName,
+  compilerOptions,
+  code,
+) {
   const tsPath = path.join(consumerDir, `check-${profileName}.ts`);
   const configPath = path.join(consumerDir, `tsconfig.${profileName}.json`);
   fs.writeFileSync(tsPath, `${code.join("\n")}\n`, "utf8");
