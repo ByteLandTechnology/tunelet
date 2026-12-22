@@ -409,6 +409,10 @@ allocation. The preparation, the configuration and `formant_generation` in
 the telemetry do not change. After `reset()`, the processor gives the same
 PCM output as `Processor::new` for equal inputs, settings and seeds.
 
+Configuration changes keep the audio histories, also when
+`resynthesis.stereo_output` changes the voice pan. A change of
+`resynthesis.latency_mode` clears them.
+
 ## Feedback and telemetry
 
 These calls read the state of the processor. They do not change the audio.
@@ -581,7 +585,7 @@ page that opens the JavaScript.
 | `Int16Array` finite tail          | `beginDrain()`, `drain(left, right)`, `drainMono(audio)`                                         |
 | `Float32Array` finite tail        | `beginDrain()`, `drainF32(left, right)`, `drainMonoF32(audio)`                                   |
 | Zero-copy `Float32` tail          | `beginDrain()`, `drainF32InPlace(frames)`, `drainMonoF32InPlace(frames)`                         |
-| Configured tail budget            | `tailFrames()`                                                                                   |
+| Tail budget                       | `tailFrames()`                                                                                   |
 | Reset or release memory           | `reset()`, `free()`, `views.dispose()`                                                           |
 
 ### Audio buffers

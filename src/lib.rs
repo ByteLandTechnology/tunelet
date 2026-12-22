@@ -89,8 +89,9 @@
 //!
 //! After the last input block, call [`Processor::begin_drain`] one time. Then
 //! render drain blocks until a call returns zero. Each call fills the unused
-//! output with zeros. The drain uses a finite configured budget and mutes
-//! aspiration. It is not a silence detector.
+//! output with zeros. The drain uses the finite budget from
+//! [`Processor::tail_frames`] and mutes aspiration. It is not a silence
+//! detector.
 //!
 //! Every drain call that returns frames keeps [`Feedback`] and [`Telemetry`]
 //! for that block. After the last tail frames, the next non-empty drain call
