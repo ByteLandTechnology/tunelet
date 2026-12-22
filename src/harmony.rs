@@ -37,7 +37,8 @@ const GAIN_RELEASE: Q12 = Q12::from_bits(81);
 /// sources use the related [`HarmonyConfig`] fields. The MIDI sources use
 /// [`crate::ControlEvent::Midi`]. The configuration of the sources that are
 /// not selected is still validated and kept. If the selected source changes,
-/// the active MIDI notes release.
+/// the keybed projects its held notes onto the new source, and unselected MIDI
+/// voices release.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(
     all(feature = "wasm", target_arch = "wasm32"),
@@ -65,20 +66,39 @@ pub enum HarmonySource {
     ChordViaMidi,
     /// A note from any channel goes to the first free voice. If all four
     /// voices are busy, the note steals the voice with the oldest assignment.
-    /// The stolen note stays pending until it resumes or until its Note
-    /// Off. If a Note Off releases a voice, that voice resumes the pending
-    /// note with the newest assignment. Only a pending note with a positive
-    /// assignment order can resume. A repeated Note On for an active pitch
-    /// updates its gain and its assignment order. Note Off matches the pitch
-    /// on all channels.
+    /// The stolen note stays in the keybed until it resumes or until its Note
+    /// Off. If a Note Off releases a voice, that voice resumes the held pitch
+    /// with the newest assignment. A repeated Note On for an active pitch
+    /// updates its gain and its assignment order. Note Off releases the note
+    /// on its channel.
     MidiOmni,
-    /// Voice `n` follows MIDI channel `n` for the zero-based channels 0..=3.
+    /// Voices follow MIDI channels through [`HarmonyConfig::midi_channel_map`]
+    /// and [`HarmonyConfig::midi_base_channel`].
     ///
-    /// Other valid MIDI channels do not control voices. Each channel has one
-    /// current note. Note Off releases that note only if the pitch is the
-    /// same. This is the default.
+    /// Each voice plays the newest held note across the channels for that
+    /// voice. If that note stops, the voice resumes the next newest held note
+    /// on those channels. This is the default.
     #[default]
     MidiChannels,
+}
+
+/// How [`HarmonySource::MidiChannels`] assigns the 16 MIDI channels to the
+/// four harmony voices.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+#[cfg_attr(
+    all(feature = "wasm", target_arch = "wasm32"),
+    derive(serde::Serialize, serde::Deserialize, tsify::Tsify),
+    serde(rename_all = "camelCase")
+)]
+pub enum MidiChannelMap {
+    /// Channel `c` in `midi_base_channel..=midi_base_channel + 3` controls
+    /// voice `c - midi_base_channel`. Other channels do not control voices.
+    /// This is the default.
+    #[default]
+    BaseWindow,
+    /// Channel `c` in 0..=15 controls voice `c % 4`.
+    WrapFour,
 }
 
 /// The scale that smart intervals and chords by degree use.
@@ -240,6 +260,7 @@ pub enum Inversion {
 /// - A register of 50%.
 /// - A closed voicing and zero portamento.
 /// - Four voices for the interval sources.
+/// - [`MidiChannelMap::BaseWindow`] with base channel 0.
 /// - A pitch-bend range of two semitones.
 ///
 /// These settings configure all sources. Only the fields for the selected
@@ -329,6 +350,31 @@ pub struct HarmonyConfig {
         tsify(optional, type = "number | undefined")
     )]
     pub voices: u8,
+    /// How [`HarmonySource::MidiChannels`] assigns channels to voices.
+    ///
+    /// The default is [`MidiChannelMap::BaseWindow`]. Other harmony sources
+    /// ignore this field. In JavaScript, the field is optional and an absent
+    /// or `undefined` value gives the default.
+    #[cfg_attr(
+        all(feature = "wasm", target_arch = "wasm32"),
+        serde(default, deserialize_with = "deserialize_default"),
+        tsify(optional, type = "MidiChannelMap | undefined")
+    )]
+    pub midi_channel_map: MidiChannelMap,
+    /// The first MIDI channel of the four-channel window for
+    /// [`MidiChannelMap::BaseWindow`], 0..=12.
+    ///
+    /// The default is 0. In [`HarmonySource::MidiChannels`] with
+    /// [`MidiChannelMap::BaseWindow`], voice `n` follows
+    /// `midi_base_channel + n`. Other harmony sources and
+    /// [`MidiChannelMap::WrapFour`] ignore this field. In JavaScript, the field
+    /// is optional and an absent or `undefined` value gives 0.
+    #[cfg_attr(
+        all(feature = "wasm", target_arch = "wasm32"),
+        serde(default, deserialize_with = "deserialize_default"),
+        tsify(optional, type = "number | undefined")
+    )]
+    pub midi_base_channel: u8,
     /// The maximum pitch bend in semitones, 0..=24.
     ///
     /// The default is 2. A [`MidiEvent::PitchBend`] value of -8192 lowers the
@@ -357,6 +403,18 @@ fn default_voices() -> u8 {
 fn deserialize_voices<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u8, D::Error> {
     use serde::Deserialize;
     Ok(Option::<u8>::deserialize(deserializer)?.unwrap_or_else(default_voices))
+}
+
+/// Decodes an optional field and maps an absent or `undefined` value to its
+/// default.
+#[cfg(all(feature = "wasm", target_arch = "wasm32"))]
+pub(crate) fn deserialize_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + serde::Deserialize<'de>,
+{
+    use serde::Deserialize;
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 /// The default pitch-bend range in semitones.
@@ -389,6 +447,8 @@ impl Default for HarmonyConfig {
             voicing_spread_percent: 0.0,
             portamento_ms: 0.0,
             voices: HARMONY_VOICES as u8,
+            midi_channel_map: MidiChannelMap::BaseWindow,
+            midi_base_channel: 0,
             pitch_bend_semitones: 2.0,
         }
     }
@@ -412,10 +472,203 @@ impl HarmonyConfig {
         validate_chromatic_intervals(self.chromatic_intervals)?;
         validate_diatonic_intervals(self.diatonic_intervals)?;
         validate_voices(self.voices)?;
+        validate_midi_base_channel(self.midi_base_channel)?;
         validate_register_percent(self.register_percent)?;
         validate_voicing_spread_percent(self.voicing_spread_percent)?;
         validate_portamento_ms(self.portamento_ms)?;
         validate_pitch_bend_semitones(self.pitch_bend_semitones)
+    }
+
+    /// If `channel` is in the active window, returns its voice index 0..=3.
+    fn map_channel(self, channel: u8) -> Option<usize> {
+        match self.midi_channel_map {
+            MidiChannelMap::WrapFour => Some(usize::from(channel) % HARMONY_VOICES),
+            MidiChannelMap::BaseWindow => {
+                let offset = channel.checked_sub(self.midi_base_channel)?;
+                let voice = usize::from(offset);
+                (voice < HARMONY_VOICES).then_some(voice)
+            }
+        }
+    }
+}
+
+/// Allocates a 16-channel by 128-note table on the heap and keeps that shape
+/// in the boxed-array type.
+fn prepare_keybed_table<T: Copy>(value: T) -> Box<[[T; 128]; 16]> {
+    vec![[value; 128]; 16]
+        .into_boxed_slice()
+        .try_into()
+        .unwrap_or_else(|_| unreachable!("prepared MIDI keybed length"))
+}
+
+/// A fixed-size 16-channel by 128-note MIDI keybed.
+struct MidiKeybed {
+    /// Held notes for each channel 0..=15. Bit `n` is note `n` in 0..=127.
+    held: [u128; 16],
+    /// Nonzero velocity 1..=127 for each held note on each channel.
+    velocity: Box<[[u8; 128]; 16]>,
+    /// Monotonic press order for each held note on each channel.
+    order: Box<[[u32; 128]; 16]>,
+    /// Monotonic counter of Note On events.
+    next_order: u32,
+    /// Released notes on each channel that the pedal of the same channel
+    /// holds.
+    sustained: [u128; 16],
+    /// Released notes on each channel that a pedal on any channel holds.
+    sustained_any: [u128; 16],
+    /// The sustain-pedal state (controller 64), one bit for each channel.
+    pedals: u16,
+    /// The centered 14-bit pitch bend on each channel.
+    bend: [i16; 16],
+    /// The latest centered 14-bit pitch bend across all channels.
+    latest_bend: i16,
+}
+
+impl MidiKeybed {
+    /// Returns an empty keybed with heap-allocated velocity and order tables.
+    fn new() -> Self {
+        Self {
+            held: [0; 16],
+            velocity: prepare_keybed_table(0),
+            order: prepare_keybed_table(0),
+            next_order: 0,
+            sustained: [0; 16],
+            sustained_any: [0; 16],
+            pedals: 0,
+            bend: [0; 16],
+            latest_bend: 0,
+        }
+    }
+
+    /// Releases all notes and pedals and centers the pitch bend on all 16
+    /// channels.
+    fn clear(&mut self) {
+        self.held = [0; 16];
+        self.next_order = 0;
+        self.sustained = [0; 16];
+        self.sustained_any = [0; 16];
+        self.pedals = 0;
+        self.bend = [0; 16];
+        self.latest_bend = 0;
+    }
+
+    /// Returns the notes that sound on `ch`: the held notes and the notes that
+    /// sustain holds. If `combined` is `true`, a pedal on any channel holds the
+    /// notes of all channels.
+    fn sounding(&self, ch: usize, combined: bool) -> u128 {
+        let sustained = if combined {
+            self.sustained_any[ch]
+        } else {
+            self.sustained[ch]
+        };
+        self.held[ch] | sustained
+    }
+
+    /// Returns `true` if a pedal holds the released notes of `ch`.
+    fn pedal_active(&self, ch: usize, combined: bool) -> bool {
+        if combined {
+            self.pedals != 0
+        } else {
+            self.pedals & (1 << ch) != 0
+        }
+    }
+
+    /// If `next_order` is `u32::MAX`, renumbers sounding notes into `1..=count`.
+    fn compact_orders(&mut self, voice_orders: &mut [u32; HARMONY_VOICES]) {
+        let mut rank = 0_u32;
+        let mut floor = 0_u32;
+        loop {
+            let mut min_order = u32::MAX;
+            let mut found = false;
+            for ch in 0..16 {
+                let mut bits = self.sounding(ch, true);
+                while bits != 0 {
+                    let n = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let ord = self.order[ch][n];
+                    if ord > floor && (!found || ord < min_order) {
+                        min_order = ord;
+                        found = true;
+                    }
+                }
+            }
+            if !found {
+                break;
+            }
+            rank += 1;
+            for ch in 0..16 {
+                let mut bits = self.sounding(ch, true);
+                while bits != 0 {
+                    let n = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    if self.order[ch][n] == min_order {
+                        self.order[ch][n] = rank;
+                    }
+                }
+            }
+            for voice_order in voice_orders.iter_mut() {
+                if *voice_order == min_order {
+                    *voice_order = rank;
+                }
+            }
+            if min_order == u32::MAX {
+                break;
+            }
+            floor = min_order;
+        }
+        self.next_order = rank;
+    }
+
+    /// Records a MIDI event whose channel, note, velocity and bend are valid.
+    fn record(&mut self, event: MidiEvent, voice_orders: &mut [u32; HARMONY_VOICES]) {
+        match event {
+            MidiEvent::AllNotesOff => self.clear(),
+            MidiEvent::NoteOn {
+                channel,
+                note,
+                velocity,
+            } if velocity != 0 => {
+                if self.next_order == u32::MAX {
+                    self.compact_orders(voice_orders);
+                }
+                let ch = usize::from(channel);
+                let n = usize::from(note);
+                self.next_order += 1;
+                let bit = 1_u128 << n;
+                self.held[ch] |= bit;
+                self.sustained[ch] &= !bit;
+                self.sustained_any[ch] &= !bit;
+                self.velocity[ch][n] = velocity;
+                self.order[ch][n] = self.next_order;
+            }
+            MidiEvent::NoteOn { channel, note, .. } | MidiEvent::NoteOff { channel, note } => {
+                let ch = usize::from(channel);
+                let released = self.held[ch] & (1_u128 << note);
+                self.held[ch] &= !released;
+                if self.pedal_active(ch, false) {
+                    self.sustained[ch] |= released;
+                }
+                if self.pedal_active(ch, true) {
+                    self.sustained_any[ch] |= released;
+                }
+            }
+            MidiEvent::PitchBend { channel, value } => {
+                self.bend[usize::from(channel)] = value;
+                self.latest_bend = value;
+            }
+            MidiEvent::SustainPedal { channel, held } => {
+                let ch = usize::from(channel);
+                if held {
+                    self.pedals |= 1 << ch;
+                } else {
+                    self.pedals &= !(1 << ch);
+                    self.sustained[ch] = 0;
+                    if self.pedals == 0 {
+                        self.sustained_any = [0; 16];
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -448,6 +701,16 @@ pub(crate) fn validate_voices(voices: u8) -> Result<(), Error> {
         i64::from(voices),
         0,
         HARMONY_VOICES as i64,
+    )
+}
+
+/// Checks the first channel of the four-channel MIDI window.
+fn validate_midi_base_channel(midi_base_channel: u8) -> Result<(), Error> {
+    check_count(
+        "resynthesis.harmony.midi_base_channel",
+        i64::from(midi_base_channel),
+        0,
+        12,
     )
 }
 
@@ -512,9 +775,10 @@ pub(crate) struct HarmonyState {
     midi_period: [Q6; HARMONY_VOICES],
     /// The Q12 velocity gain of each allocated note.
     midi_gain: [Q12; HARMONY_VOICES],
-    /// The signed event order of each voice assignment. Voice stealing uses
-    /// it to find the oldest voice.
-    midi_order: [i32; HARMONY_VOICES],
+    /// The monotonic event order of each voice assignment.
+    midi_order: [u32; HARMONY_VOICES],
+    /// The last MIDI channel of each voice for [`HarmonySource::MidiChannels`].
+    midi_channel: [usize; HARMONY_VOICES],
     /// The smoothed Q6 target period. If it is zero, the next active target
     /// sets it directly.
     portamento_period: [Q6; HARMONY_VOICES],
@@ -555,31 +819,12 @@ pub(crate) struct HarmonyState {
     /// The Q14 half-life coefficient. The controller applies it one time at
     /// each voice control step.
     porta_decay: Q14,
-    /// The Q12 gain of each stolen note that is still held, by MIDI pitch.
-    ///
-    /// Zero marks an inactive entry.
-    pending_gain: [Q12; 128],
-    /// The signed assignment order of each pending note. The largest positive
-    /// value resumes first.
-    pending_order: [i32; 128],
-    /// The sustain latches for notes that Note Off released while sustain was
-    /// active.
-    sustained: [bool; 128],
-    /// The sustain latches for the four allocated voice slots.
-    voice_sustained: [bool; HARMONY_VOICES],
-    /// The sustain-pedal state (controller 64) for each MIDI channel.
-    sustain_held: [bool; 16],
-    /// The centered 14-bit pitch bend on each MIDI channel.
-    pitch_bend: [i16; 16],
+    /// The 16-channel by 128-note MIDI keybed.
+    keybed: MidiKeybed,
     /// The Q14 pitch-bend ratio on each MIDI channel.
     bend_ratio: [Q14; 16],
-    /// The latest centered 14-bit pitch bend across all channels.
-    omni_pitch_bend: i16,
-    /// The Q14 pitch-bend ratio from `omni_pitch_bend`.
-    omni_bend_ratio: Q14,
-    /// The wrapping i32 counter of Note On and Note Off events. A reset sets
-    /// it to zero. The note assignment compares its signed values.
-    event_counter: i32,
+    /// The Q14 pitch-bend ratio of the latest bend across all channels.
+    latest_bend_ratio: Q14,
     /// The precomputed Q12 velocity gains for all 128 MIDI velocity values.
     gains: [Q12; 128],
 }
@@ -594,6 +839,7 @@ impl HarmonyState {
             midi_period: [Q6::ZERO; HARMONY_VOICES],
             midi_gain: [Q12::ZERO; HARMONY_VOICES],
             midi_order: [0; HARMONY_VOICES],
+            midi_channel: std::array::from_fn(|voice| voice),
             portamento_period: [Q6::ZERO; HARMONY_VOICES],
             current_ratio: [Q14::ONE; HARMONY_VOICES],
             smoothed_gain: [Q12::ZERO; HARMONY_VOICES],
@@ -609,16 +855,9 @@ impl HarmonyState {
             scale_target: [Q6::ZERO; HARMONY_VOICES],
             scale_note: [0; HARMONY_VOICES],
             porta_decay: Q14::ZERO,
-            pending_gain: [Q12::ZERO; 128],
-            pending_order: [0; 128],
-            sustained: [false; 128],
-            voice_sustained: [false; HARMONY_VOICES],
-            sustain_held: [false; 16],
-            pitch_bend: [0; 16],
+            keybed: MidiKeybed::new(),
             bend_ratio: [Q14::ONE; 16],
-            omni_pitch_bend: 0,
-            omni_bend_ratio: Q14::ONE,
-            event_counter: 0,
+            latest_bend_ratio: Q14::ONE,
             gains: std::array::from_fn(|i| velocity_gain(i as u8)),
         };
         result.prepare_intervals();
@@ -628,13 +867,21 @@ impl HarmonyState {
 
     /// Applies a configuration that validation already accepted.
     ///
-    /// If the source changes, the function calls `reset`. It prepares the
-    /// tables again only for the fields that changed.
+    /// If the source or the active channel map changes, the function projects
+    /// the held keybed notes onto the active voices. Unselected voices then
+    /// decay and held notes stay active. It prepares the tables again only for
+    /// the fields that changed.
     pub(crate) fn apply_config(&mut self, config: HarmonyConfig) {
         let old = self.config;
         self.config = config;
         if old.source != config.source {
-            self.reset();
+            self.reproject_keybed();
+        } else if config.source == HarmonySource::MidiChannels
+            && (old.midi_channel_map != config.midi_channel_map
+                || (config.midi_channel_map == MidiChannelMap::BaseWindow
+                    && old.midi_base_channel != config.midi_base_channel))
+        {
+            self.reproject_channels();
         }
         if old.key != config.key
             || old.scale != config.scale
@@ -651,11 +898,7 @@ impl HarmonyState {
             self.prepare_portamento();
         }
         if old.pitch_bend_semitones != config.pitch_bend_semitones {
-            for channel in 0..16 {
-                self.bend_ratio[channel] =
-                    bend_ratio(self.pitch_bend[channel], config.pitch_bend_semitones);
-            }
-            self.omni_bend_ratio = bend_ratio(self.omni_pitch_bend, config.pitch_bend_semitones);
+            self.prepare_pitch_bend();
         }
         if old.source != config.source
             || old.key != config.key
@@ -700,15 +943,19 @@ impl HarmonyState {
     pub(crate) fn set_voices(&mut self, voices: u8) {
         self.config.voices = voices;
     }
-    /// Releases all MIDI notes and starts the MIDI assignment order again.
+    /// Calculates the pitch-bend ratios of all channels again.
+    fn prepare_pitch_bend(&mut self) {
+        let semitones = self.config.pitch_bend_semitones;
+        self.bend_ratio = self.keybed.bend.map(|value| bend_ratio(value, semitones));
+        self.latest_bend_ratio = bend_ratio(self.keybed.latest_bend, semitones);
+    }
+    /// Releases all MIDI notes and clears the keybed.
     ///
     /// The function clears these items:
     ///
+    /// - The 16-channel keybed, with its sustain pedals and pitch bend.
     /// - The active MIDI periods, which releases the voices.
-    /// - The pending stolen notes and their assignment orders.
-    /// - The sustained notes, the sustain pedals and the pitch-bend state.
     /// - The portamento start state.
-    /// - The MIDI event counter.
     ///
     /// It keeps the gain envelopes, the current ratios, the output and target
     /// periods, the scale tables and the last note numbers, gains and orders.
@@ -719,18 +966,11 @@ impl HarmonyState {
     /// with the gain release. The other chord sources keep their chord
     /// preparation.
     pub(crate) fn reset(&mut self) {
+        self.keybed.clear();
+        self.bend_ratio.fill(Q14::ONE);
+        self.latest_bend_ratio = Q14::ONE;
         self.midi_period.fill(Q6::ZERO);
         self.portamento_period.fill(Q6::ZERO);
-        self.pending_gain.fill(Q12::ZERO);
-        self.pending_order.fill(0);
-        self.sustained.fill(false);
-        self.voice_sustained.fill(false);
-        self.sustain_held.fill(false);
-        self.pitch_bend.fill(0);
-        self.bend_ratio.fill(Q14::ONE);
-        self.omni_pitch_bend = 0;
-        self.omni_bend_ratio = Q14::ONE;
-        self.event_counter = 0;
         if self.config.source == HarmonySource::ChordViaMidi {
             self.setup_chord();
         }
@@ -855,17 +1095,167 @@ impl HarmonyState {
             index as i32,
         )
     }
+    /// Projects the sounding keybed notes onto the voice slots of the active
+    /// source.
+    fn reproject_keybed(&mut self) {
+        match self.config.source {
+            HarmonySource::MidiOmni | HarmonySource::ChordViaMidi => self.reproject_omni_voices(),
+            HarmonySource::MidiChannels => self.reproject_channels(),
+            HarmonySource::FixedInterval
+            | HarmonySource::SmartInterval
+            | HarmonySource::ChordByDegree
+            | HarmonySource::ChordByName => {
+                self.midi_period.fill(Q6::ZERO);
+                self.portamento_period.fill(Q6::ZERO);
+            }
+        }
+    }
+    /// Projects the 16-channel keybed onto up to four omni voices.
+    fn reproject_omni_voices(&mut self) {
+        let mut any_held = 0_u128;
+        for ch in 0..16 {
+            any_held |= self.keybed.sounding(ch, true);
+        }
+        let mut selected_note = [0_usize; HARMONY_VOICES];
+        let mut selected_gain = [Q12::ZERO; HARMONY_VOICES];
+        let mut selected_order = [0_u32; HARMONY_VOICES];
+        let mut count = 0_usize;
+        let mut bits = any_held;
+        while bits != 0 {
+            let note = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let mut max_order = 0_u32;
+            let mut max_vel = 0_u8;
+            for ch in 0..16 {
+                if (self.keybed.sounding(ch, true) & (1_u128 << note)) != 0 {
+                    let order = self.keybed.order[ch][note];
+                    if order > max_order {
+                        max_order = order;
+                        max_vel = self.keybed.velocity[ch][note];
+                    }
+                }
+            }
+            let gain = self.gains[usize::from(max_vel)];
+            if count < HARMONY_VOICES {
+                let mut pos = count;
+                while pos > 0 && selected_order[pos - 1] > max_order {
+                    selected_note[pos] = selected_note[pos - 1];
+                    selected_gain[pos] = selected_gain[pos - 1];
+                    selected_order[pos] = selected_order[pos - 1];
+                    pos -= 1;
+                }
+                selected_note[pos] = note;
+                selected_gain[pos] = gain;
+                selected_order[pos] = max_order;
+                count += 1;
+            } else if max_order > selected_order[0] {
+                let mut pos = 0;
+                while pos + 1 < HARMONY_VOICES && selected_order[pos + 1] < max_order {
+                    selected_note[pos] = selected_note[pos + 1];
+                    selected_gain[pos] = selected_gain[pos + 1];
+                    selected_order[pos] = selected_order[pos + 1];
+                    pos += 1;
+                }
+                selected_note[pos] = note;
+                selected_gain[pos] = gain;
+                selected_order[pos] = max_order;
+            }
+        }
+        let was_active: [bool; HARMONY_VOICES] =
+            std::array::from_fn(|v| self.midi_period[v] != Q6::ZERO);
+        let mut voice_kept = [false; HARMONY_VOICES];
+        let mut pitch_placed = [false; HARMONY_VOICES];
+        for voice in 0..HARMONY_VOICES {
+            if was_active[voice] {
+                if let Some(idx) = (0..count)
+                    .find(|&i| !pitch_placed[i] && selected_note[i] as i32 == self.midi_note[voice])
+                {
+                    voice_kept[voice] = true;
+                    pitch_placed[idx] = true;
+                    self.midi_gain[voice] = selected_gain[idx];
+                    self.midi_order[voice] = selected_order[idx];
+                }
+            }
+        }
+        for idx in 0..count {
+            if pitch_placed[idx] {
+                continue;
+            }
+            let voice = if let Some(free) =
+                (0..HARMONY_VOICES).find(|&v| !voice_kept[v] && !was_active[v])
+            {
+                self.portamento_period[free] = Q6::ZERO;
+                free
+            } else {
+                let mut oldest = None;
+                for (v, &kept) in voice_kept.iter().enumerate() {
+                    if !kept && oldest.is_none_or(|prev| self.midi_order[v] < self.midi_order[prev])
+                    {
+                        oldest = Some(v);
+                    }
+                }
+                oldest.unwrap_or(0)
+            };
+            self.assign(
+                voice,
+                selected_note[idx],
+                selected_gain[idx],
+                selected_order[idx],
+            );
+            voice_kept[voice] = true;
+        }
+        for (voice, &kept) in voice_kept.iter().enumerate() {
+            if !kept {
+                self.midi_period[voice] = Q6::ZERO;
+            }
+        }
+    }
+    /// Projects the 16-channel keybed onto the four channel-mapped voices.
+    fn reproject_channels(&mut self) {
+        let mut best_note = [0_usize; HARMONY_VOICES];
+        let mut best_vel = [0_u8; HARMONY_VOICES];
+        let mut best_order = [0_u32; HARMONY_VOICES];
+        let mut best_channel = self.midi_channel;
+        for ch in 0..16 {
+            let Some(voice) = self.config.map_channel(ch as u8) else {
+                continue;
+            };
+            let mut bits = self.keybed.sounding(ch, false);
+            while bits != 0 {
+                let note = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let order = self.keybed.order[ch][note];
+                if order > best_order[voice] {
+                    best_order[voice] = order;
+                    best_note[voice] = note;
+                    best_channel[voice] = ch;
+                    best_vel[voice] = self.keybed.velocity[ch][note];
+                }
+            }
+        }
+        self.midi_channel = best_channel;
+        for voice in 0..HARMONY_VOICES {
+            if best_order[voice] != 0 {
+                if self.midi_period[voice] == Q6::ZERO {
+                    self.portamento_period[voice] = Q6::ZERO;
+                }
+                let gain = self.gains[usize::from(best_vel[voice])];
+                self.assign(voice, best_note[voice], gain, best_order[voice]);
+            } else {
+                self.midi_period[voice] = Q6::ZERO;
+            }
+        }
+    }
     /// Applies a MIDI event with channel, note, velocity and bend values that
     /// are already in range.
-    /// Returns `true` if resynthesis must make its next control step due.
-    /// This occurs after a new note assignment, after an unheld Note Off or
-    /// pedal release on a channel that the MIDI source uses, and after an
-    /// active Pitch Bend. The omni sources steal the oldest voice and resume
-    /// the newest pending note. If two orders are equal, strict comparisons
-    /// keep the lowest voice index or pitch. While sustain is active, Note Off
-    /// latches active notes until the pedal releases. All Notes Off calls
-    /// `reset` and returns `false`. The gain releases occur at the next
-    /// control steps.
+    ///
+    /// Every event updates the 16-channel keybed. Returns `true` if resynthesis
+    /// must make its next control step due. This occurs after a new note
+    /// assignment, after each Note Off on a channel that the MIDI source uses,
+    /// after a pedal release that changes a voice and after a Pitch Bend that
+    /// the source uses. If sustain holds the note of a Note Off, the voices do
+    /// not change and the function returns `false`. All Notes Off calls `reset`
+    /// and returns `false`. The gain releases occur at the next control steps.
     pub(crate) fn apply_validated_midi(&mut self, event: MidiEvent) -> bool {
         let (channel, note, velocity) = match event {
             MidiEvent::AllNotesOff => {
@@ -873,235 +1263,75 @@ impl HarmonyState {
                 return false;
             }
             MidiEvent::PitchBend { channel, value } => {
-                let idx = usize::from(channel);
+                self.keybed.record(event, &mut self.midi_order);
                 let ratio = bend_ratio(value, self.config.pitch_bend_semitones);
-                self.pitch_bend[idx] = value;
-                self.bend_ratio[idx] = ratio;
-                self.omni_pitch_bend = value;
-                self.omni_bend_ratio = ratio;
-                return self.config.source != HarmonySource::MidiChannels || channel < 4;
+                self.bend_ratio[usize::from(channel)] = ratio;
+                self.latest_bend_ratio = ratio;
+                return self.config.source != HarmonySource::MidiChannels
+                    || self.config.map_channel(channel).is_some();
             }
-            MidiEvent::SustainPedal { channel, held } => {
-                return self.apply_sustain_pedal(usize::from(channel), held);
+            MidiEvent::SustainPedal { held, .. } => {
+                self.keybed.record(event, &mut self.midi_order);
+                return !held && self.release_sustained();
             }
             MidiEvent::NoteOn {
                 channel,
                 note,
                 velocity,
-            } => (channel, usize::from(note), i32::from(velocity)),
+            } => (channel, usize::from(note), velocity),
             MidiEvent::NoteOff { channel, note } => (channel, usize::from(note), 0),
         };
-        self.event_counter = self.event_counter.wrapping_add(1);
-        let gain = self.gains[velocity as usize];
+        self.keybed.record(event, &mut self.midi_order);
+        let combined = self.config.source != HarmonySource::MidiChannels;
+        if velocity == 0 && self.keybed.pedal_active(usize::from(channel), combined) {
+            return false;
+        }
         let control_due = match self.config.source {
             HarmonySource::MidiOmni | HarmonySource::ChordViaMidi => {
-                if velocity == 0 {
-                    if self.sustain_held.contains(&true) {
-                        let mut active = self.pending_order[note] != 0;
-                        for voice in 0..HARMONY_VOICES {
-                            if self.voice_has_note(voice, note) {
-                                self.voice_sustained[voice] = true;
-                                active = true;
-                            }
-                        }
-                        if active {
-                            self.sustained[note] = true;
-                        }
-                        return false;
-                    }
-                    self.sustained[note] = false;
-                    self.clear_pending(note);
-                    let mut released = None;
-                    for voice in 0..HARMONY_VOICES {
-                        if self.voice_has_note(voice, note) {
-                            self.midi_period[voice] = Q6::ZERO;
-                            self.voice_sustained[voice] = false;
-                            released = Some(voice);
-                        }
-                    }
-                    if let Some(voice) = released {
-                        self.resume_pending(voice);
-                    }
+                let already_active =
+                    velocity != 0 && (0..HARMONY_VOICES).any(|v| self.voice_has_note(v, note));
+                self.reproject_omni_voices();
+                !already_active
+            }
+            HarmonySource::MidiChannels => {
+                if self.config.map_channel(channel).is_some() {
+                    self.reproject_channels();
                     true
                 } else {
-                    self.sustained[note] = false;
-                    if let Some(voice) = (0..HARMONY_VOICES).find(|&v| self.voice_has_note(v, note))
-                    {
-                        self.voice_sustained[voice] = false;
-                        self.midi_gain[voice] = gain;
-                        self.midi_order[voice] = self.event_counter;
-                        false
-                    } else {
-                        self.clear_pending(note);
-                        let voice = if let Some(free) =
-                            (0..HARMONY_VOICES).find(|&v| self.midi_period[v] == Q6::ZERO)
-                        {
-                            self.portamento_period[free] = Q6::ZERO;
-                            free
-                        } else {
-                            let mut oldest = 0;
-                            for i in 1..HARMONY_VOICES {
-                                if self.midi_order[i] < self.midi_order[oldest] {
-                                    oldest = i;
-                                }
-                            }
-                            let stolen = self.midi_note[oldest] as usize;
-                            self.pending_gain[stolen] = self.midi_gain[oldest];
-                            self.pending_order[stolen] = self.midi_order[oldest];
-                            oldest
-                        };
-                        self.voice_sustained[voice] = false;
-                        self.assign(voice, note, gain, self.event_counter);
-                        true
-                    }
+                    false
                 }
             }
-            HarmonySource::MidiChannels if channel < 4 => {
-                let voice = usize::from(channel);
-                if velocity == 0 {
-                    if self.voice_has_note(voice, note) {
-                        if self.sustain_held[voice] {
-                            self.voice_sustained[voice] = true;
-                            self.sustained[note] = true;
-                            false
-                        } else {
-                            self.midi_period[voice] = Q6::ZERO;
-                            self.voice_sustained[voice] = false;
-                            self.clear_pending(note);
-                            true
-                        }
-                    } else {
-                        if !self.sustain_held[voice] {
-                            self.clear_pending(note);
-                        }
-                        true
-                    }
-                } else {
-                    if self.voice_sustained[voice] && self.midi_period[voice] != Q6::ZERO {
-                        let old_note = self.midi_note[voice] as usize;
-                        self.voice_sustained[voice] = false;
-                        self.clear_sustained_if_unused(old_note);
-                    }
-                    self.sustained[note] = false;
-                    self.voice_sustained[voice] = false;
-                    if self.midi_period[voice] == Q6::ZERO {
-                        self.portamento_period[voice] = Q6::ZERO;
-                    }
-                    self.assign(voice, note, gain, self.event_counter);
-                    true
-                }
-            }
-            _ => {
-                if velocity == 0 && !self.sustain_held[usize::from(channel)] {
-                    self.clear_pending(note);
-                }
-                false
-            }
+            HarmonySource::FixedInterval
+            | HarmonySource::SmartInterval
+            | HarmonySource::ChordByDegree
+            | HarmonySource::ChordByName => false,
         };
         if self.config.source == HarmonySource::ChordViaMidi {
             self.setup_chord();
         }
         control_due
     }
-    /// Sets the sustain-pedal state for `channel`. If sustain ends, releases
-    /// the sustained notes.
-    fn apply_sustain_pedal(&mut self, channel: usize, held: bool) -> bool {
-        self.sustain_held[channel] = held;
-        if held {
-            return false;
+    /// Projects the keybed again after a pedal release, and returns `true` if
+    /// the note of a voice changed.
+    fn release_sustained(&mut self) -> bool {
+        let before = (self.midi_period, self.midi_note);
+        match self.config.source {
+            HarmonySource::MidiOmni | HarmonySource::ChordViaMidi => self.reproject_omni_voices(),
+            HarmonySource::MidiChannels => self.reproject_channels(),
+            _ => return false,
         }
-        if matches!(
-            self.config.source,
-            HarmonySource::MidiOmni | HarmonySource::ChordViaMidi
-        ) {
-            if self.sustain_held.contains(&true) {
-                return false;
-            }
-            for pending in 0..128 {
-                if self.sustained[pending] {
-                    self.clear_pending(pending);
-                }
-            }
-            let mut released = false;
-            for voice in 0..HARMONY_VOICES {
-                let note = self.midi_note[voice] as usize;
-                if self.midi_period[voice] != Q6::ZERO
-                    && (self.sustained[note] || self.voice_sustained[voice])
-                {
-                    self.midi_period[voice] = Q6::ZERO;
-                    self.voice_sustained[voice] = false;
-                    released = true;
-                    self.resume_pending(voice);
-                }
-            }
-            self.sustained.fill(false);
-            self.voice_sustained.fill(false);
-            if released {
-                if self.config.source == HarmonySource::ChordViaMidi {
-                    self.setup_chord();
-                }
-                return true;
-            }
-            return false;
+        let changed = before != (self.midi_period, self.midi_note);
+        if changed && self.config.source == HarmonySource::ChordViaMidi {
+            self.setup_chord();
         }
-        if self.config.source == HarmonySource::MidiChannels && channel < HARMONY_VOICES {
-            let mut released = false;
-            if self.voice_sustained[channel] {
-                self.voice_sustained[channel] = false;
-                if self.midi_period[channel] != Q6::ZERO {
-                    let note = self.midi_note[channel] as usize;
-                    self.midi_period[channel] = Q6::ZERO;
-                    self.clear_sustained_if_unused(note);
-                    released = true;
-                }
-            }
-            if !self.sustain_held.contains(&true) {
-                self.sustained.fill(false);
-            }
-            return released;
-        } else if !self.sustain_held.contains(&true) {
-            self.sustained.fill(false);
-            self.voice_sustained.fill(false);
-        }
-        false
-    }
-    /// If no sustained voice slot holds `note`, clears `sustained[note]`.
-    fn clear_sustained_if_unused(&mut self, note: usize) {
-        let used = (0..HARMONY_VOICES)
-            .any(|voice| self.voice_sustained[voice] && self.voice_has_note(voice, note));
-        if !used {
-            self.sustained[note] = false;
-        }
-    }
-    /// Resumes the pending note with the newest positive assignment order on
-    /// `voice`.
-    fn resume_pending(&mut self, voice: usize) {
-        let mut best_order = 0;
-        let mut best = None;
-        for (pending, &order) in self.pending_order.iter().enumerate() {
-            if order > best_order {
-                best_order = order;
-                best = Some(pending);
-            }
-        }
-        if let Some(pending) = best {
-            let pending_gain = self.pending_gain[pending];
-            self.assign(voice, pending, pending_gain, best_order);
-            self.voice_sustained[voice] = self.sustained[pending];
-            self.clear_pending(pending);
-        }
+        changed
     }
     /// If `voice` has an active MIDI assignment for `note`, returns `true`.
     fn voice_has_note(&self, voice: usize, note: usize) -> bool {
         self.midi_period[voice] != Q6::ZERO && self.midi_note[voice] == note as i32
     }
-    /// Clears the stolen-note state of `note`.
-    fn clear_pending(&mut self, note: usize) {
-        self.pending_gain[note] = Q12::ZERO;
-        self.pending_order[note] = 0;
-    }
     /// Assigns a validated MIDI pitch, gain and event order to a voice.
-    fn assign(&mut self, voice: usize, note: usize, gain: Q12, order: i32) {
+    fn assign(&mut self, voice: usize, note: usize, gain: Q12, order: u32) {
         self.midi_period[voice] = self.cents_period(f64::from((note as i32 - 60) * 100));
         self.midi_note[voice] = note as i32;
         self.midi_gain[voice] = gain;
@@ -1143,9 +1373,9 @@ impl HarmonyState {
             if self.portamento_period[voice] > Q6::ZERO {
                 let ratio = period.div(self.portamento_period[voice]);
                 let bend = if self.config.source == HarmonySource::MidiChannels {
-                    self.bend_ratio[voice]
+                    self.bend_ratio[self.midi_channel[voice]]
                 } else {
-                    self.omni_bend_ratio
+                    self.latest_bend_ratio
                 };
                 self.current_ratio[voice] = if bend == Q14::ONE {
                     ratio

@@ -40,9 +40,10 @@ pub enum MidiEvent {
     ///
     /// A value of `0` gives no bend. `-8192` lowers the pitch by the
     /// configured bend range, and `8191` raises it by that range. In
-    /// [`crate::HarmonySource::MidiChannels`], channels `0..=3` bend voices
-    /// `0..=3`. Other harmony sources and the correction keyboard use the
-    /// latest bend from any channel.
+    /// [`crate::HarmonySource::MidiChannels`], a channel bends the voice that
+    /// plays its note, as [`crate::HarmonyConfig::midi_channel_map`] selects.
+    /// Other harmony sources and the correction keyboard use the latest bend
+    /// from any channel.
     PitchBend {
         /// The MIDI channel, 0..=15.
         channel: u8,
@@ -52,8 +53,8 @@ pub enum MidiEvent {
     /// The sustain pedal changes state (controller 64).
     ///
     /// While sustain is active, [`Self::NoteOff`] holds active notes until the
-    /// pedal releases. [`crate::HarmonySource::MidiChannels`] tracks channels
-    /// `0..=3` separately. [`crate::HarmonySource::MidiOmni`],
+    /// pedal releases. [`crate::HarmonySource::MidiChannels`] tracks each
+    /// channel separately. [`crate::HarmonySource::MidiOmni`],
     /// [`crate::HarmonySource::ChordViaMidi`] and the correction keyboard
     /// combine all channels. When all 16 channels release the pedal, the
     /// sustained notes release.
@@ -65,14 +66,13 @@ pub enum MidiEvent {
     },
     /// All notes stop (controller 123).
     ///
-    /// For harmony, it clears the active MIDI assignments, the stolen notes,
-    /// the sustained notes, the sustain pedals and the pitch bend on all
-    /// channels. In MIDI-chord mode, it also releases the chord voices. The
-    /// gain envelopes do not change, so the released voices decay. The
-    /// prepared targets of the named and degree chord sources do not change.
-    /// For the correction keyboard, it clears keys 0..=127, sustained notes,
-    /// sustain pedals and pitch bend, and loads the configured correction
-    /// notes again.
+    /// For harmony, it clears the MIDI keybed, the sustain pedals and the pitch
+    /// bend on all channels and releases the active MIDI voices. In MIDI-chord
+    /// mode, it also releases the chord voices. The gain envelopes do not
+    /// change, so the released voices decay. The prepared targets of the named
+    /// and degree chord sources do not change. For the correction keyboard, it
+    /// clears keys 0..=127, sustained keys, sustain pedals, pitch bend and any
+    /// latched chord, and loads [`crate::CorrectionConfig::notes`] again.
     AllNotesOff,
 }
 
