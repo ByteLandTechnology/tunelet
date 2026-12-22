@@ -5,8 +5,9 @@
 //! other than 44.1 kHz and 48 kHz, a fixed-point polyphase resampler converts
 //! to and from the 44.1 kHz or 48 kHz core. The signal chain is
 //! Punch → Warm → pitch tracking and resynthesis → Alien → reverb → output
-//! gain. The default configuration enables chromatic pitch correction and one
-//! choir voice. The optional effects and the formant stage are disabled.
+//! gain → global mix → global bypass. The default configuration enables
+//! chromatic pitch correction, one choir voice and a full wet mix. The
+//! optional effects, the formant stage and the global bypass are disabled.
 //!
 //! # Preparing and configuring
 //!

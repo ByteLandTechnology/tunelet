@@ -15,7 +15,7 @@ browsers and Node.js.
 [GitHub Packages](https://github.com/ByteLandTechnology/tunelet/pkgs/npm/tunelet) ·
 [API documentation](https://docs.rs/tunelet)
 
-![The tunelet signal chain: Punch, Warm, pitch tracking and resynthesis, Alien, reverb and the output gain](docs/images/signal-chain.svg)
+![The tunelet signal chain: Punch, Warm, pitch tracking and resynthesis, Alien, reverb, the output gain, the global mix, the global bypass and the dry paths](docs/images/signal-chain.svg)
 
 ## Contents
 
@@ -177,10 +177,12 @@ voice. It disables the effects and the formant stage.
 | Formant        | Changes the vocal tract with an LPC model and aspiration    | Disabled       | `resynthesis.formant`    |
 | Alien          | Plays recent audio in reverse loops                         | Disabled       | `alien`                  |
 | Reverb         | Echo, Schroeder, SmallRoom, Binaural, MediumHall, LargeHall | Disabled       | `reverb`                 |
-| Output gain    | Linear gain, 0..=64, before `-32767..=32767` clipping       | 1              | `output_gain`            |
+| Output gain    | Linear gain, 0..=64, before `-32767..=32767` wet clamp      | 1              | `output_gain`            |
+| Global mix     | Wet fraction, 0..=1, with a delayed raw dry path            | 1              | `mix`                    |
+| Global bypass  | 200-frame crossfade to the delayed raw dry path             | Disabled       | `bypass`                 |
 
 The internal Q14 stages use `i64` products and saturate at the `i32`
-limits. Decrease `output_gain` to prevent `-32767..=32767` clipping on
+limits. Decrease `output_gain` to prevent `-32767..=32767` saturation on
 multi-voice mixes.
 
 `resynthesis.correction.humanize` sets the relaxation on sustained notes, in
@@ -195,9 +197,15 @@ vibrato, also at zero retune time.
 
 `resynthesis.latency_mode` selects `Standard` (1,593 nominal core frames,
 default) or `LowLatency` (50 nominal core frames, causal formant analysis).
-`resynthesis.dry_mix` sets the dry fraction at the resynthesis stage. The dry
-path starts after Warm and uses the same 1,593-frame or 50-frame delay. All
-six reverb modes keep the stereo dry signal.
+
+`punch.mix`, `warm.mix`, `alien.mix` and `reverb.mix` set the Q14 wet
+fraction of each effect stage, in `0..=1`. In Warm, the 50 Hz high-pass
+filter operates only on the wet path. All six reverb modes keep the stereo
+dry signal. `resynthesis.dry_mix` sets the dry fraction after Warm. `mix` and
+`bypass` use the raw input before Punch. These dry paths have the same
+1,593-frame or 50-frame core delay as the active latency mode. At rates
+other than 44.1 kHz and 48 kHz, `bypass` keeps the rate conversion. Thus, the
+bypassed output is not bit-exact at those rates.
 
 ### Harmony sources
 
@@ -290,8 +298,9 @@ These rules apply to the offsets:
 Events with equal offsets execute in slice order. An empty block accepts no
 events. A stage event replaces all settings of that stage. To change one scalar
 field without a stage copy, use `ControlEvent::Parameter` with a
-`ParameterControl` variant. For fields that are not scalar parameters, start
-from `processor.config()`.
+`ParameterControl` variant. `ControlEvent::OutputGain`, `ControlEvent::Mix` and
+`ControlEvent::Bypass` update `output_gain`, `mix` and `bypass` directly. For
+other fields, start from `processor.config()`.
 
 Harmony MIDI uses `ControlEvent::Midi`. MIDI for the correction keyboard uses
 `ControlEvent::CorrectionMidi`. For example, these events change the resynthesis
@@ -624,7 +633,8 @@ and show enums as string literals. To change the configuration, do these steps:
 
 If a required field is absent or a value is not valid, the call throws a
 JavaScript `Error`. If an optional field is absent or `undefined`, it gets its
-default. `resynthesis.latencyMode` defaults to `"standard"`.
+default. `mix`, `punch.mix`, `warm.mix` and `alien.mix` default to 1, and
+`bypass` defaults to `false`. `resynthesis.latencyMode` defaults to `"standard"`.
 `resynthesis.correction.humanize`,
 `resynthesis.correction.flexTune` and
 `resynthesis.correction.vibratoPreserve` default to 0, and
@@ -642,8 +652,10 @@ telemetry use `bigint`. Frame offsets, block lengths and latency use
 ### Events
 
 The optional event argument is a `TimedEvent[]`. Controls use a `type`
-discriminant and a `value` payload. The reset control has no payload. For
-example, this event changes the final gain before the first frame:
+discriminant and a `value` payload (`configure`, `resynthesis`, `punch`,
+`warm`, `alien`, `reverb`, `outputGain`, `mix`, `bypass`, `parameter`, `midi`
+and `correctionMidi`). The `reset` control has no payload. For example, this
+event changes the final gain before the first frame:
 
 ```ts
 { offset: 0, event: { type: "outputGain", value: 0.5 } }

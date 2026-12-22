@@ -7,6 +7,7 @@ use crate::effects::warm::Warm;
 use crate::events::{
     EventCursor, PackedMidiRecord, ValidatedEvent, ValidatedEvents, ValidatedPackedMidi,
 };
+use crate::numeric::fixed::{Fixed, Q14};
 use crate::numeric::rng::RandomStream;
 use crate::numeric::NumericContext;
 use crate::resample::Resampler;
@@ -15,6 +16,18 @@ use crate::{
     ControlActivity, ControlEvent, Error, PackedMidiEvent, ParameterControl, PrepareConfig,
     ProcessorConfig, SampleRate, TimedEvent,
 };
+
+/// The length in frames of the global bypass crossfade.
+const BYPASS_FADE_FRAMES: u8 = 200;
+
+/// Allocates the raw PCM delay buffer for the longest latency mode on the heap
+/// one time.
+fn prepare_dry() -> Box<[i16; resynthesis::LATENCY_FRAMES]> {
+    vec![0_i16; resynthesis::LATENCY_FRAMES]
+        .into_boxed_slice()
+        .try_into()
+        .unwrap_or_else(|_| unreachable!("prepared dry buffer length"))
+}
 
 /// Selects the output channel layout for the downmix and the peak meters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,6 +79,16 @@ pub struct Processor {
     ///
     /// The temporary aspiration mute of a drain is not stored here.
     config: ProcessorConfig,
+    /// The raw PCM ring before Punch at the core rate, for global `mix` and
+    /// `bypass`. The latency mode selects the read delay.
+    dry: Box<[i16; resynthesis::LATENCY_FRAMES]>,
+    /// The current frame slot in `dry`, always less than 1,593.
+    dry_index: usize,
+    /// The quantized Q14 global wet weight.
+    mix: Q14,
+    /// The bypass crossfade position in `0..=200`. Zero is active and 200 is
+    /// bypassed.
+    bypass_fade: u8,
     /// The input dynamics stage, which advances only while it is enabled.
     punch: Punch,
     /// The input saturation stage, which advances only while it is enabled.
@@ -131,9 +154,9 @@ impl Processor {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidConfig`] if a stage field or the output gain is
-    /// not valid. This check occurs before the allocation of the histories.
-    /// At resampled rates, if the scaled core buffers for
+    /// Returns [`Error::InvalidConfig`] if a stage field, the output gain or the
+    /// global mix is not valid. This check occurs before the allocation of the
+    /// histories. At resampled rates, if the scaled core buffers for
     /// `prepare.max_block_frames` exceed the size limit or fail to allocate,
     /// the method also returns [`Error::InvalidConfig`]. The types of
     /// `preparation` already make sure that the block limit is not zero and
@@ -148,6 +171,10 @@ impl Processor {
             core_rate,
             resampler,
             config,
+            dry: prepare_dry(),
+            dry_index: 0,
+            mix: Q14::from_f64((config.mix * 100.0) as f64 / 100.0),
+            bypass_fade: if config.bypass { BYPASS_FADE_FRAMES } else { 0 },
             punch: Punch::new(core_rate, config.punch),
             warm: Warm::new(core_rate, config.warm),
             resynthesis: Box::new(Resynthesis::new(core_rate, config.resynthesis)),
@@ -584,10 +611,11 @@ impl Processor {
     ///
     /// At 44.1 kHz and 48 kHz, the value is 1,593 frames in
     /// [`crate::LatencyMode::Standard`] or 50 frames in
-    /// [`crate::LatencyMode::LowLatency`], and the dry path has the same delay.
-    /// At other rates, the value scales the core delay to host frames and adds
-    /// the polyphase filter delay. Resampled voices, choir delays and effects
-    /// have their own timing. Thus, this value does not align all paths.
+    /// [`crate::LatencyMode::LowLatency`], and the dry paths of
+    /// `resynthesis.dry_mix`, `mix` and `bypass` have the same delay. At other
+    /// rates, the value scales the core delay to host frames and adds the
+    /// polyphase filter delay. Resampled voices, choir delays and effects have
+    /// their own timing. Thus, this value does not align all paths.
     pub fn latency_frames(&self) -> usize {
         let core_latency = resynthesis::latency_frames(self.config.resynthesis.latency_mode);
         match &self.resampler {
@@ -822,6 +850,9 @@ impl Processor {
         if self.config.reverb != config.reverb {
             self.reverb.set_config(config.reverb);
         }
+        if self.config.mix != config.mix {
+            self.mix = Q14::from_f64((config.mix * 100.0) as f64 / 100.0);
+        }
         self.config = config;
         self.drain_remaining = None;
     }
@@ -829,12 +860,13 @@ impl Processor {
     /// Clears the audio histories, held notes, pitch feedback, peak and frame
     /// count.
     ///
-    /// This method cancels an active drain. It also clears the correction
-    /// ratio, the Punch envelopes, the Warm filters, the Alien recording and
-    /// the reverb delays. It clears the harmony MIDI keybed and releases the
-    /// active MIDI voices and chord voices. It releases correction keys 0..=127,
-    /// clears any latched correction chord and loads the configured correction
-    /// notes again. It keeps these items:
+    /// This method cancels an active drain and settles the bypass crossfade.
+    /// It clears the global dry buffer, the correction ratio, the Punch
+    /// envelopes, the Warm filters, the Alien recording and the reverb delays.
+    /// It clears the harmony MIDI keybed and releases the active MIDI voices
+    /// and chord voices. It releases correction keys 0..=127, clears any
+    /// latched correction chord and loads the configured correction notes
+    /// again. It keeps these items:
     ///
     /// - the configuration
     /// - the random stream and the arctangent lookup position of Punch
@@ -853,6 +885,13 @@ impl Processor {
         if let Some(resampler) = &mut self.resampler {
             resampler.reset();
         }
+        self.dry.fill(0);
+        self.dry_index = 0;
+        self.bypass_fade = if self.config.bypass {
+            BYPASS_FADE_FRAMES
+        } else {
+            0
+        };
         self.punch.reset();
         self.warm.reset();
         self.resynthesis.reset();
@@ -899,9 +938,9 @@ impl Processor {
     /// Applies a validated control immediately before its frame is rendered.
     ///
     /// A stage event replaces one stage in the active configuration. A scalar
-    /// parameter event updates one field and its quantized state. MIDI and
-    /// reset events act directly. A reset does not discard later events in the
-    /// block.
+    /// parameter, gain, mix or bypass event updates one field and its quantized
+    /// state. MIDI and reset events act directly. A reset does not discard
+    /// later events in the block.
     fn apply(&mut self, event: ValidatedEvent) {
         match event.into_inner() {
             ControlEvent::Configure(value) => self.apply_config(value),
@@ -914,6 +953,17 @@ impl Processor {
             ControlEvent::Reverb(value) => self.apply_stage(|config| config.reverb = value),
             ControlEvent::OutputGain(value) => {
                 self.config.output_gain = value;
+                self.drain_remaining = None;
+            }
+            ControlEvent::Mix(value) => {
+                if self.config.mix != value {
+                    self.mix = Q14::from_f64((value * 100.0) as f64 / 100.0);
+                }
+                self.config.mix = value;
+                self.drain_remaining = None;
+            }
+            ControlEvent::Bypass(value) => {
+                self.config.bypass = value;
                 self.drain_remaining = None;
             }
             ControlEvent::Parameter(parameter) => self.apply_parameter(parameter),
@@ -1057,6 +1107,15 @@ impl Processor {
 
     /// Renders one core frame through the stages without host meter updates.
     fn next_core(&mut self, mut input: i16, layout: OutputLayout) -> [i16; 2] {
+        let delay = resynthesis::latency_frames(self.config.resynthesis.latency_mode);
+        let read =
+            (self.dry_index + resynthesis::LATENCY_FRAMES - delay) % resynthesis::LATENCY_FRAMES;
+        let dry_sample = self.dry[read];
+        self.dry[self.dry_index] = input;
+        self.dry_index += 1;
+        if self.dry_index == resynthesis::LATENCY_FRAMES {
+            self.dry_index = 0;
+        }
         if self.config.punch.enabled {
             input = self.punch.process_sample(input, &mut self.numeric);
         }
@@ -1068,9 +1127,30 @@ impl Processor {
         let alien = self.alien.process_sample(voice);
         let reverb = self.reverb.process_sample(alien, layout);
         let gain = (self.config.output_gain as f64 * 256.0) as i64;
-        reverb.map(|sample| {
-            (((i64::from(sample.to_bits()) * gain) >> 8) << 1).clamp(-32767, 32767) as i16
-        })
+        let wet = reverb
+            .map(|sample| (((i64::from(sample.to_bits()) * gain) >> 8) << 1).clamp(-32767, 32767));
+        let mix_wet = i64::from(self.mix.to_bits());
+        let mix_dry = i64::from((Q14::ONE - self.mix).to_bits());
+        let dry = i64::from(dry_sample);
+        let mixed = wet.map(|channel| (dry * mix_dry + channel * mix_wet) >> 14);
+        if self.config.bypass {
+            if self.bypass_fade < BYPASS_FADE_FRAMES {
+                self.bypass_fade += 1;
+            }
+        } else if self.bypass_fade > 0 {
+            self.bypass_fade -= 1;
+        }
+        if self.bypass_fade == 0 {
+            mixed.map(|channel| channel.clamp(-32767, 32767) as i16)
+        } else {
+            let bypass_wet: Q14 = Fixed::<0>::from_bits(i32::from(self.bypass_fade))
+                .div(Fixed::<0>::from_bits(i32::from(BYPASS_FADE_FRAMES)));
+            let dry_w = i64::from(bypass_wet.to_bits());
+            let active_w = i64::from((Q14::ONE - bypass_wet).to_bits());
+            mixed.map(|channel| {
+                (((channel * active_w + dry * dry_w) >> 14).clamp(-32767, 32767)) as i16
+            })
+        }
     }
 
     /// Applies an optional mono downmix and updates the output peaks and frame
@@ -1535,9 +1615,9 @@ pub struct Telemetry {
     /// The largest absolute clipped sample of the left and the right output
     /// in the window, divided by 32768.
     ///
-    /// The measurement is after the output gain. In mono calls, both entries
-    /// measure the mono sample after the downmix. Each value is in
-    /// 0..=32767/32768.
+    /// The measurement is after the output gain, the global mix and the bypass.
+    /// In mono calls, both entries measure the mono sample after the downmix.
+    /// Each value is in 0..=32767/32768.
     pub output_peak: [f32; 2],
     /// The largest absolute wet contribution of the reverb in the window,
     /// where 1 is full scale.

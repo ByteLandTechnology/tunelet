@@ -134,6 +134,7 @@ const EXACT_REPLACEMENTS = [
   ["[`crate::CorrectionMidiMode::Latch`]", '`"latch"`'],
   ["[`CorrectionMidiMode::Latch`]", '`"latch"`'],
   ["[`MultiVoiceMode::Choir`]", '`"choir"`'],
+  ["[`crate::LatencyMode`]", "`LatencyMode`"],
   ["[`crate::LatencyMode::Standard`]", '`"standard"`'],
   ["[`LatencyMode::Standard`]", '`"standard"`'],
   ["[`crate::LatencyMode::LowLatency`]", '`"lowLatency"`'],
