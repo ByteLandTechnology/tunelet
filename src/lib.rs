@@ -23,7 +23,8 @@
 //! that are not active.
 //!
 //! A configuration value is a copy. If you change it, the processor does not
-//! change until [`Processor::set_config`] or a configuration event applies it.
+//! change until [`Processor::set_config`], [`Processor::patch_config`] or a
+//! configuration event applies it.
 //! You can change settings between blocks, or at a frame offset with a
 //! [`TimedEvent`]. To change the sample rate or the block limit, you
 //! must make a new processor.
@@ -150,21 +151,24 @@ pub mod wasm;
 
 pub use config::{
     ratio_to_semitones, semitones_to_ratio, ControlActivity, PrepareConfig, Preset,
-    ProcessorConfig, SampleRate,
+    ProcessorConfig, ProcessorConfigPatch, SampleRate,
 };
-pub use effects::alien::AlienConfig;
-pub use effects::punch::PunchConfig;
-pub use effects::reverb::{ReverbConfig, ReverbMode};
-pub use effects::warm::WarmConfig;
+pub use effects::alien::{AlienConfig, AlienConfigPatch};
+pub use effects::punch::{PunchConfig, PunchConfigPatch};
+pub use effects::reverb::{ReverbConfig, ReverbConfigPatch, ReverbMode};
+pub use effects::warm::{WarmConfig, WarmConfigPatch};
 pub use error::{ConfigProblem, Error, EventProblem};
 pub use events::{ControlEvent, PackedMidiEvent, ParameterControl, TimedEvent};
-pub use formant::FormantConfig;
+pub use formant::{FormantConfig, FormantConfigPatch};
 pub use harmony::{
-    ChordDegree, ChordName, HarmonyConfig, HarmonyScale, HarmonySource, Inversion, MidiChannelMap,
-    HARMONY_VOICES,
+    ChordDegree, ChordName, HarmonyConfig, HarmonyConfigPatch, HarmonyScale, HarmonySource,
+    Inversion, MidiChannelMap, HARMONY_VOICES,
 };
 pub use midi::MidiEvent;
-pub use pitch::PitchConfig;
+pub use pitch::{PitchConfig, PitchConfigPatch};
 pub use processor::{Feedback, Processor, Telemetry};
-pub use resynthesis::{CorrectionConfig, LatencyMode, MultiVoiceMode, ResynthesisConfig};
+pub use resynthesis::{
+    CorrectionConfig, CorrectionConfigPatch, LatencyMode, MultiVoiceMode, ResynthesisConfig,
+    ResynthesisConfigPatch,
+};
 pub use scale::{CorrectionMidiMode, CorrectionScale, NoteMask, PitchClass};

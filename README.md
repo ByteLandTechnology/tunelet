@@ -304,11 +304,11 @@ These rules apply to the offsets:
 - An offset must not be less than the offset before it.
 
 Events with equal offsets execute in slice order. An empty block accepts no
-events. A stage event replaces all settings of that stage. To change one scalar
-field without a stage copy, use `ControlEvent::Parameter` with a
-`ParameterControl` variant. `ControlEvent::OutputGain`, `ControlEvent::Mix` and
-`ControlEvent::Bypass` update `output_gain`, `mix` and `bypass` directly. For
-other fields, start from `processor.config()`.
+events. A stage event replaces all settings of that stage. Use
+`ControlEvent::Parameter` with `ParameterControl` to change one scalar field.
+`ControlEvent::OutputGain`, `ControlEvent::Mix` and `ControlEvent::Bypass`
+update `output_gain`, `mix` and `bypass` directly. Use `ControlEvent::Patch` to
+change selected fields, or start from `processor.config()`.
 
 Harmony MIDI uses `ControlEvent::Midi`. MIDI for the correction keyboard uses
 `ControlEvent::CorrectionMidi`. For example, these events change the resynthesis
@@ -546,31 +546,31 @@ page that opens the JavaScript.
 
 ### TypeScript API
 
-| Operation                         | TypeScript API                                                                               |
-| --------------------------------- | -------------------------------------------------------------------------------------------- |
-| Shared initialization             | `loadTunelet(source?)`                                                                       |
-| Mono `Int16Array` to stereo       | `process(input, left, right, events?)`                                                       |
-| Stereo `Int16Array` with MIDI     | `processWithMidi(input, left, right, midi)`                                                  |
-| Mono `Float32Array` to stereo     | `processF32(input, left, right, events?)`                                                    |
-| In-place `Int16Array` mono        | `processMono(audio, events?)`                                                                |
-| In-place `Int16Array` with MIDI   | `processMonoWithMidi(audio, midi)`                                                           |
-| In-place `Float32Array` mono      | `processMonoF32(audio, events?)`                                                             |
-| Fixed `Float32` buffer offsets    | `inputF32Ptr`, `leftF32Ptr`, `rightF32Ptr`                                                   |
-| Cached `Float32` memory views     | `new TuneletAudioViews(memory, processor)`                                                   |
-| Zero-copy `Float32` stereo        | `processF32InPlace(frames, events?)`                                                         |
-| Zero-copy `Float32` mono          | `processMonoF32InPlace(frames, events?)`                                                     |
-| Configuration                     | `config()`, `setConfig(config)`, `defaultConfig()`, `presetConfig(preset)`                   |
-| Scales and pitch ratios           | `noteMaskFromKeyScale(key, scale)`, `semitonesToRatio(semitones)`, `ratioToSemitones(ratio)` |
-| Control activity                  | `controlActivity()`                                                                          |
-| Information about the preparation | `sampleRate`, `maxBlockFrames`, `latencyFrames`                                              |
-| Feedback                          | `feedback()`, `takeFeedback()`                                                               |
-| Telemetry                         | `telemetry()`, `takeTelemetry()`                                                             |
-| Formant envelopes                 | `formantEnvelope(maxFrequencyHz, input, output)`                                             |
-| `Int16Array` finite tail          | `beginDrain()`, `drain(left, right)`, `drainMono(audio)`                                     |
-| `Float32Array` finite tail        | `beginDrain()`, `drainF32(left, right)`, `drainMonoF32(audio)`                               |
-| Zero-copy `Float32` tail          | `beginDrain()`, `drainF32InPlace(frames)`, `drainMonoF32InPlace(frames)`                     |
-| Configured tail budget            | `tailFrames()`                                                                               |
-| Reset or release memory           | `reset()`, `free()`, `views.dispose()`                                                       |
+| Operation                         | TypeScript API                                                                                   |
+| --------------------------------- | ------------------------------------------------------------------------------------------------ |
+| Shared initialization             | `loadTunelet(source?)`                                                                           |
+| Mono `Int16Array` to stereo       | `process(input, left, right, events?)`                                                           |
+| Stereo `Int16Array` with MIDI     | `processWithMidi(input, left, right, midi)`                                                      |
+| Mono `Float32Array` to stereo     | `processF32(input, left, right, events?)`                                                        |
+| In-place `Int16Array` mono        | `processMono(audio, events?)`                                                                    |
+| In-place `Int16Array` with MIDI   | `processMonoWithMidi(audio, midi)`                                                               |
+| In-place `Float32Array` mono      | `processMonoF32(audio, events?)`                                                                 |
+| Fixed `Float32` buffer offsets    | `inputF32Ptr`, `leftF32Ptr`, `rightF32Ptr`                                                       |
+| Cached `Float32` memory views     | `new TuneletAudioViews(memory, processor)`                                                       |
+| Zero-copy `Float32` stereo        | `processF32InPlace(frames, events?)`                                                             |
+| Zero-copy `Float32` mono          | `processMonoF32InPlace(frames, events?)`                                                         |
+| Configuration                     | `config()`, `setConfig(config)`, `patchConfig(patch)`, `defaultConfig()`, `presetConfig(preset)` |
+| Scales and pitch ratios           | `noteMaskFromKeyScale(key, scale)`, `semitonesToRatio(semitones)`, `ratioToSemitones(ratio)`     |
+| Control activity                  | `controlActivity()`                                                                              |
+| Information about the preparation | `sampleRate`, `maxBlockFrames`, `latencyFrames`                                                  |
+| Feedback                          | `feedback()`, `takeFeedback()`                                                                   |
+| Telemetry                         | `telemetry()`, `takeTelemetry()`                                                                 |
+| Formant envelopes                 | `formantEnvelope(maxFrequencyHz, input, output)`                                                 |
+| `Int16Array` finite tail          | `beginDrain()`, `drain(left, right)`, `drainMono(audio)`                                         |
+| `Float32Array` finite tail        | `beginDrain()`, `drainF32(left, right)`, `drainMonoF32(audio)`                                   |
+| Zero-copy `Float32` tail          | `beginDrain()`, `drainF32InPlace(frames)`, `drainMonoF32InPlace(frames)`                         |
+| Configured tail budget            | `tailFrames()`                                                                                   |
+| Reset or release memory           | `reset()`, `free()`, `views.dispose()`                                                           |
 
 ### Audio buffers
 
@@ -619,8 +619,9 @@ and `views.right`.
 
 These lifetime rules apply to `Float32` views:
 
-- A new `Tunelet`, `setConfig`, `events`, packed MIDI, `controlActivity`,
-  feedback, telemetry or `formantEnvelope` can grow Wasm memory and detach
+- A new `Tunelet`, `setConfig`, `patchConfig`, `events`, packed MIDI,
+  `controlActivity`, feedback, telemetry or `formantEnvelope` can grow Wasm
+  memory and detach
   `memory.buffer`.
 - Read `views.input` before each input write so `TuneletAudioViews` checks
   `memory.buffer` and refreshes detached views.
@@ -655,6 +656,13 @@ default. `mix`, `punch.mix`, `warm.mix` and `alien.mix` default to 1, and
 extra object properties. The generated declarations contain the parameter
 documentation from the Rust types.
 
+To change selected fields without a full configuration copy, give a
+`ProcessorConfigPatch` object to `patchConfig(patch)`. All fields in
+`ProcessorConfigPatch` and the stage patches are optional. Absent or `undefined`
+fields keep their active values on the processor. `patchConfig()` validates the
+supplied fields and the pitch bounds before any state changes. Each successful
+call cancels an active drain, also for an empty `{}` patch.
+
 `resynthesis.randomSeed` and the `processedFrames` field of feedback and
 telemetry use `bigint`. Frame offsets, block lengths and latency use
 `number`.
@@ -669,6 +677,13 @@ event changes the final gain before the first frame:
 
 ```ts
 { offset: 0, event: { type: "outputGain", value: 0.5 } }
+```
+
+To merge selected configuration fields before a frame, use
+`ControlEvent::Patch` (`type: "patch"`):
+
+```ts
+{ offset: 0, event: { type: "patch", value: { resynthesis: { dryMix: 0.2 } } } }
 ```
 
 A scalar parameter event nests a `ParameterControl` object:
@@ -771,7 +786,7 @@ allocate and grow Wasm memory:
 - A new `Tunelet` instance.
 - Configuration conversion.
 - Supplied events when a call gives more events than before, or when an event
-  converts a stage configuration.
+  converts a configuration or a patch.
 - Packed MIDI words when a call gives more words than before.
 - Errors.
 - Control activity, feedback and telemetry.
