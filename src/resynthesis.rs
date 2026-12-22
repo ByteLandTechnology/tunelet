@@ -572,7 +572,8 @@ pub(crate) struct Resynthesis {
     /// telemetry reads them.
     voice_ratios: [Q14; HARMONY_VOICES + 1],
     /// The signed history frame that the formant model used for the last
-    /// frame. The audio path sets it, and only the formant envelope reads it.
+    /// frame. The audio path sets it from the lead reader. All Harmony voices
+    /// and the formant envelope read it.
     formant_position: i32,
     /// Two cascaded anti-alias filter sections. If the shift is not upward,
     /// they have coefficients of 1.0 and zero.
@@ -1902,13 +1903,15 @@ impl Resynthesis {
                     self.previous_output[slot] = Q14::ZERO;
                     continue;
                 }
-                let (mut value, center) = history::interpolation(&self.filtered, position);
+                let (mut value, _) = history::interpolation(&self.filtered, position);
                 if self.config.formant.enabled {
-                    let formant_position = center - FORMANT_OFFSET_FRAMES;
+                    // Use the model at the lead position for all voices. A
+                    // reader with a high ratio jumps back in each period. If
+                    // its model also jumps back, the filter can be unstable.
                     value = Q14::from_bits(self.formant.forward_voice(
                         slot,
                         value.to_bits(),
-                        formant_position,
+                        self.formant_position,
                         frame_noise,
                     ));
                     value = self.apply_glottal(slot, value);
