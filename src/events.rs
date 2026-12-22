@@ -409,6 +409,17 @@ impl PackedMidiRecord for [u32; 2] {
     }
 }
 
+/// Gives validated events in frame order.
+pub(crate) trait EventCursor {
+    /// Consumes the next event at `frame`, or returns `None` if no event is
+    /// due.
+    fn next_at(&mut self, frame: usize) -> Option<ValidatedEvent>;
+
+    /// Returns the offset of the next event without consumption, or `None` if
+    /// no events remain.
+    fn peek_offset(&self) -> Option<usize>;
+}
+
 /// A packed MIDI slice that is fully validated before the processor uses an
 /// entry.
 pub(crate) struct ValidatedPackedMidi<'a, T> {
@@ -437,10 +448,12 @@ impl<'a, T: PackedMidiRecord> ValidatedPackedMidi<'a, T> {
         }
         Ok(Self { remaining: events })
     }
+}
 
+impl<T: PackedMidiRecord> EventCursor for ValidatedPackedMidi<'_, T> {
     /// Consumes the next supported MIDI event at `frame`, or returns `None` if
     /// no event is due.
-    pub(crate) fn next_at(&mut self, frame: usize) -> Option<ValidatedEvent> {
+    fn next_at(&mut self, frame: usize) -> Option<ValidatedEvent> {
         while let Some((first, remaining)) = self.remaining.split_first() {
             let event = first.into_event();
             if event.offset != frame {
@@ -452,6 +465,10 @@ impl<'a, T: PackedMidiRecord> ValidatedPackedMidi<'a, T> {
             }
         }
         None
+    }
+
+    fn peek_offset(&self) -> Option<usize> {
+        self.remaining.first().map(|item| item.into_event().offset)
     }
 }
 
@@ -507,20 +524,26 @@ impl<'a> ValidatedEvents<'a> {
         }
         Ok(Self { remaining: events })
     }
+}
 
+impl EventCursor for ValidatedEvents<'_> {
     /// Consumes one event at `frame`, or returns `None` if no event is due.
     ///
     /// The caller visits all frames in increasing order. At each frame, it
     /// calls this method again until it returns `None`. This keeps the slice
     /// order of equal offsets. If the caller skips the frame of an event, the
     /// cursor cannot move forward.
-    pub(crate) fn next_at(&mut self, frame: usize) -> Option<ValidatedEvent> {
+    fn next_at(&mut self, frame: usize) -> Option<ValidatedEvent> {
         let (event, remaining) = self.remaining.split_first()?;
         if event.offset != frame {
             return None;
         }
         self.remaining = remaining;
         Some(ValidatedEvent(event.event))
+    }
+
+    fn peek_offset(&self) -> Option<usize> {
+        self.remaining.first().map(|event| event.offset)
     }
 }
 

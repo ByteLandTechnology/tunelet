@@ -21,15 +21,17 @@
 //! - Field names use camelCase.
 //! - Enum values are strings.
 //! - Each object must contain all required fields.
-//! - The optional correction `humanize` and `flexTune` fields default to 0.
+//! - The optional correction `humanize`, `flexTune` and `vibratoPreserve`
+//!   fields default to 0.
 //! - The optional harmony `voices` field defaults to 4.
 //!
-//! [`default_config`] gives a configuration to start from. Control events use
-//! `{ type, value }`, and the reset control has no `value`. Scalar parameter
-//! events nest `{ type, value }` inside `{ type: "parameter", value }`. MIDI
-//! messages use `{ type, channel, note, velocity }`, with the fields that
-//! apply to the selected variant. The TypeScript declarations come from the
-//! same Rust types that validation uses.
+//! [`default_config`] and [`preset_config`] give configurations to start from.
+//! Control events use `{ type, value }`, and the reset control has no
+//! `value`. Scalar parameter events nest `{ type, value }` inside
+//! `{ type: "parameter", value }`. MIDI messages use
+//! `{ type, channel, note, velocity }`, with the fields that apply to the
+//! selected variant. The TypeScript declarations come from the same Rust types
+//! that validation uses.
 //!
 //! The class allocates the PCM storage at construction and uses it again for
 //! each block. It also keeps event and `u32` MIDI buffers and uses their
@@ -57,8 +59,9 @@
 use crate::events::{ValidatedEvents, ValidatedPackedMidi};
 use crate::processor::EnvelopeKey;
 use crate::{
-    ControlActivity, ControlEvent, Error, Feedback, MidiEvent, ParameterControl, PrepareConfig,
-    Processor, ProcessorConfig, SampleRate, Telemetry, TimedEvent,
+    ControlActivity, ControlEvent, CorrectionScale, Error, Feedback, MidiEvent, NoteMask,
+    ParameterControl, PitchClass, PrepareConfig, Preset, Processor, ProcessorConfig, SampleRate,
+    Telemetry, TimedEvent,
 };
 use js_sys::{Array, Float32Array, Int16Array, Object, Reflect, Uint32Array};
 use serde::{Deserialize, Serialize};
@@ -91,6 +94,63 @@ pub struct BlockEvents(Vec<TimedEvent>);
 #[wasm_bindgen(js_name = defaultConfig)]
 pub fn default_config() -> Result<Ts<ProcessorConfig>, JsError> {
     Ok(ProcessorConfig::default().into_ts()?)
+}
+
+/// Returns a complete, independent preset configuration for JavaScript.
+///
+/// Change its fields and give it to `Tunelet` or to `setConfig`.
+/// [`Preset::LushChoir`] sets `outputGain` to 0.35 so that the eight choir
+/// voices do not overload the output.
+///
+/// # Errors
+///
+/// If `preset` is not a valid preset name or the conversion fails, this
+/// function throws a JavaScript `Error`.
+#[wasm_bindgen(js_name = presetConfig)]
+pub fn preset_config(preset: Ts<Preset>) -> Result<Ts<ProcessorConfig>, JsError> {
+    Ok(ProcessorConfig::from_preset(preset.to_rust()?).into_ts()?)
+}
+
+/// Returns the twelve-note correction mask of `scale` with `key` as the tonic.
+///
+/// Give the result to `config.resynthesis.correction.notes`.
+///
+/// # Errors
+///
+/// If `key` or `scale` is not valid or the conversion fails, this function
+/// throws a JavaScript `Error`.
+#[wasm_bindgen(js_name = noteMaskFromKeyScale)]
+pub fn note_mask_from_key_scale(
+    key: Ts<PitchClass>,
+    scale: Ts<CorrectionScale>,
+) -> Result<Ts<NoteMask>, JsError> {
+    Ok(NoteMask::from_key_scale(key.to_rust()?, scale.to_rust()?).into_ts()?)
+}
+
+/// Converts a pitch shift in semitones, -24..=24, to a linear pitch ratio in
+/// 0.25..=4.
+///
+/// Give the result to `config.resynthesis.pitchRatio`.
+///
+/// # Errors
+///
+/// If `semitones` is not finite or is outside -24..=24, this function throws a
+/// JavaScript `Error`.
+#[wasm_bindgen(js_name = semitonesToRatio)]
+pub fn semitones_to_ratio(semitones: f32) -> Result<f32, JsError> {
+    Ok(crate::semitones_to_ratio(semitones)?)
+}
+
+/// Converts a linear pitch ratio, 0.25..=4, to a pitch shift in semitones in
+/// -24..=24.
+///
+/// # Errors
+///
+/// If `ratio` is not finite or is outside 0.25..=4, this function throws a
+/// JavaScript `Error`.
+#[wasm_bindgen(js_name = ratioToSemitones)]
+pub fn ratio_to_semitones(ratio: f32) -> Result<f32, JsError> {
+    Ok(crate::ratio_to_semitones(ratio)?)
 }
 
 /// A stateful vocal processor that JavaScript uses as the `Tunelet` class.
@@ -161,10 +221,10 @@ pub struct WasmProcessor {
 impl WasmProcessor {
     /// Prepares a processor and its reusable PCM buffers.
     ///
-    /// `sample_rate` must be 44100 or 48000. `max_block_frames` must be an
-    /// integer in 1..=4294967295. It is a limit for each call, and smaller
-    /// blocks and empty blocks are also valid. If you omit `config`, the
-    /// processor uses the default configuration. The constructor validates
+    /// `sample_rate` must be an integer in `8000..=192000`. `max_block_frames`
+    /// must be an integer in `1..=4294967295`. It is a limit for each call, and
+    /// smaller blocks and empty blocks are also valid. If you omit `config`,
+    /// the processor uses the default configuration. The constructor validates
     /// the settings before it allocates the processor or the PCM buffers. In
     /// TypeScript, use `new Tunelet(sampleRate, maxBlockFrames, config)`.
     ///
@@ -172,7 +232,7 @@ impl WasmProcessor {
     ///
     /// The constructor throws if one of these conditions occurs:
     ///
-    /// - The rate is not 44100 or 48000.
+    /// - The rate is not an integer or is outside 8000..=192000.
     /// - The block limit is not an integer or is out of range.
     /// - The configuration object is malformed or a field is missing.
     /// - The configuration is not valid.
@@ -188,11 +248,14 @@ impl WasmProcessor {
     ) -> Result<WasmProcessor, JsError> {
         // Accept JavaScript numbers without the u32 coercion of wasm-bindgen.
         // That coercion silently truncates fractions and wraps large values.
-        let rate = match sample_rate {
-            44100.0 => SampleRate::Hz44100,
-            48000.0 => SampleRate::Hz48000,
-            _ => return Err(JsError::new("sampleRate must be 44100 or 48000")),
-        };
+        let min_rate = f64::from(crate::config::MIN_SAMPLE_RATE_HZ);
+        let max_rate = f64::from(crate::config::MAX_SAMPLE_RATE_HZ);
+        if !(min_rate..=max_rate).contains(&sample_rate) || sample_rate.fract() != 0.0 {
+            return Err(JsError::new(
+                "sampleRate must be an integer in 8000..=192000",
+            ));
+        }
+        let rate = SampleRate::try_from(sample_rate as u32)?;
         if !(1.0..=f64::from(u32::MAX)).contains(&max_block_frames)
             || max_block_frames.fract() != 0.0
         {
@@ -267,9 +330,11 @@ impl WasmProcessor {
         self.input.len()
     }
 
-    /// The nominal resynthesis latency: 1,593 frames at both sample rates.
+    /// The nominal latency in host frames.
     ///
-    /// The dry path also has a delay of 1,593 frames. Resampled voices, choir
+    /// At 44.1 kHz and 48 kHz, the value is 1,593 frames and the dry path has
+    /// the same delay. At other rates, the value scales the core delay to host
+    /// frames and adds the polyphase filter delay. Resampled voices, choir
     /// delays and effects have their own timing. Thus, this value does not
     /// align all paths.
     #[wasm_bindgen(getter, js_name = latencyFrames)]
@@ -852,7 +917,8 @@ impl WasmProcessor {
     /// display.
     ///
     /// `maxFrequencyHz` must be finite, more than zero and not more than half
-    /// of the sample rate.
+    /// of the sample rate. If the sample rate is above the internal core rate,
+    /// the method writes zero for frequencies above half of the core rate.
     ///
     /// The method returns `true` if the envelopes are valid. It returns
     /// `false` and fills the two arrays with zeros if the formant stage is

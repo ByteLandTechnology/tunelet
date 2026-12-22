@@ -4,13 +4,16 @@ use crate::effects::alien::{self, Alien};
 use crate::effects::punch::Punch;
 use crate::effects::reverb::{self, Reverb};
 use crate::effects::warm::Warm;
-use crate::events::{PackedMidiRecord, ValidatedEvent, ValidatedEvents, ValidatedPackedMidi};
+use crate::events::{
+    EventCursor, PackedMidiRecord, ValidatedEvent, ValidatedEvents, ValidatedPackedMidi,
+};
 use crate::numeric::rng::RandomStream;
 use crate::numeric::NumericContext;
+use crate::resample::Resampler;
 use crate::resynthesis::{self, Resynthesis};
 use crate::{
     ControlActivity, ControlEvent, Error, PackedMidiEvent, ParameterControl, PrepareConfig,
-    ProcessorConfig, TimedEvent,
+    ProcessorConfig, SampleRate, TimedEvent,
 };
 
 /// Selects the output channel layout for the downmix and the peak meters.
@@ -54,6 +57,11 @@ pub(crate) struct EnvelopeKey {
 pub struct Processor {
     /// The fixed rate and the block limit for each call.
     preparation: PrepareConfig,
+    /// The internal 44.1 kHz or 48 kHz rate for the DSP stages.
+    core_rate: SampleRate,
+    /// The optional polyphase rate converter for host rates other than 44.1
+    /// kHz and 48 kHz.
+    resampler: Option<Resampler>,
     /// The settings that the host sees.
     ///
     /// The temporary aspiration mute of a drain is not stored here.
@@ -125,19 +133,26 @@ impl Processor {
     ///
     /// Returns [`Error::InvalidConfig`] if a stage field or the output gain is
     /// not valid. This check occurs before the allocation of the histories.
-    /// The types of `preparation` already make sure that the block limit is
-    /// not zero and that the sample rate is supported.
+    /// At resampled rates, if the scaled core buffers for
+    /// `prepare.max_block_frames` exceed the size limit or fail to allocate,
+    /// the method also returns [`Error::InvalidConfig`]. The types of
+    /// `preparation` already make sure that the block limit is not zero and
+    /// that the sample rate is supported.
     pub fn new(preparation: PrepareConfig, config: ProcessorConfig) -> Result<Self, Error> {
         config.validate()?;
-        let rate = preparation.sample_rate;
+        let host_rate = preparation.sample_rate;
+        let core_rate = host_rate.core_rate();
+        let resampler = Resampler::new(host_rate, core_rate, preparation.max_block_frames.get())?;
         Ok(Self {
             preparation,
+            core_rate,
+            resampler,
             config,
-            punch: Punch::new(rate, config.punch),
-            warm: Warm::new(rate, config.warm),
-            resynthesis: Box::new(Resynthesis::new(rate, config.resynthesis)),
+            punch: Punch::new(core_rate, config.punch),
+            warm: Warm::new(core_rate, config.warm),
+            resynthesis: Box::new(Resynthesis::new(core_rate, config.resynthesis)),
             alien: Alien::new(config.alien),
-            reverb: Reverb::new(rate, config.reverb),
+            reverb: Reverb::new(core_rate, config.reverb),
             numeric: NumericContext::new(config.resynthesis.random_seed as u32),
             peak: 0,
             input_peak: 0,
@@ -174,9 +189,7 @@ impl Processor {
         events: &[TimedEvent],
     ) -> Result<(), Error> {
         Error::check_length(input.len(), output.len())?;
-        self.process_into(input.len(), events, |processor, index| {
-            output[index] = processor.next(input[index], OutputLayout::Stereo);
-        })
+        self.process_into(input.len(), events, (input, output))
     }
 
     /// Processes mono PCM into separate left and right output slices.
@@ -201,11 +214,7 @@ impl Processor {
     ) -> Result<(), Error> {
         Error::check_length(input.len(), left.len())?;
         Error::check_length(input.len(), right.len())?;
-        self.process_into(input.len(), events, |processor, index| {
-            let frame = processor.next(input[index], OutputLayout::Stereo);
-            left[index] = frame[0];
-            right[index] = frame[1];
-        })
+        self.process_into(input.len(), events, (input, left, right))
     }
 
     /// Replaces mono PCM with the stereo result after the downmix.
@@ -227,10 +236,7 @@ impl Processor {
         audio: &mut [i16],
         events: &[TimedEvent],
     ) -> Result<(), Error> {
-        self.process_into(audio.len(), events, |processor, index| {
-            let output = processor.next(audio[index], OutputLayout::Mono);
-            audio[index] = output[0];
-        })
+        self.process_into(audio.len(), events, audio)
     }
 
     /// Processes mono `f32` audio into `[left, right]` stereo frames.
@@ -257,11 +263,7 @@ impl Processor {
         events: &[TimedEvent],
     ) -> Result<(), Error> {
         Error::check_length(input.len(), output.len())?;
-        self.process_into(input.len(), events, |processor, index| {
-            output[index] = processor
-                .next(pcm_from_f32(input[index]), OutputLayout::Stereo)
-                .map(pcm_to_f32);
-        })
+        self.process_into(input.len(), events, (input, output))
     }
 
     /// Processes mono `f32` audio into separate left and right `f32` slices.
@@ -287,11 +289,7 @@ impl Processor {
     ) -> Result<(), Error> {
         Error::check_length(input.len(), left.len())?;
         Error::check_length(input.len(), right.len())?;
-        self.process_into(input.len(), events, |processor, index| {
-            let frame = processor.next(pcm_from_f32(input[index]), OutputLayout::Stereo);
-            left[index] = pcm_to_f32(frame[0]);
-            right[index] = pcm_to_f32(frame[1]);
-        })
+        self.process_into(input.len(), events, (input, left, right))
     }
 
     /// Replaces mono `f32` audio with the stereo result after the downmix.
@@ -314,10 +312,7 @@ impl Processor {
         audio: &mut [f32],
         events: &[TimedEvent],
     ) -> Result<(), Error> {
-        self.process_into(audio.len(), events, |processor, index| {
-            let output = processor.next(pcm_from_f32(audio[index]), OutputLayout::Mono);
-            audio[index] = pcm_to_f32(output[0]);
-        })
+        self.process_into(audio.len(), events, audio)
     }
 
     /// Processes mono PCM into `[left, right]` stereo frames with packed
@@ -346,9 +341,7 @@ impl Processor {
         midi: &[PackedMidiEvent],
     ) -> Result<(), Error> {
         Error::check_length(input.len(), output.len())?;
-        self.process_midi_into(input.len(), midi, |processor, index| {
-            output[index] = processor.next(input[index], OutputLayout::Stereo);
-        })
+        self.process_midi_into(input.len(), midi, (input, output))
     }
 
     /// Processes mono PCM into separate left and right slices with packed
@@ -374,11 +367,7 @@ impl Processor {
     ) -> Result<(), Error> {
         Error::check_length(input.len(), left.len())?;
         Error::check_length(input.len(), right.len())?;
-        self.process_midi_into(input.len(), midi, |processor, index| {
-            let frame = processor.next(input[index], OutputLayout::Stereo);
-            left[index] = frame[0];
-            right[index] = frame[1];
-        })
+        self.process_midi_into(input.len(), midi, (input, left, right))
     }
 
     /// Replaces mono PCM with the stereo downmix and applies packed three-byte
@@ -401,10 +390,7 @@ impl Processor {
         audio: &mut [i16],
         midi: &[PackedMidiEvent],
     ) -> Result<(), Error> {
-        self.process_midi_into(audio.len(), midi, |processor, index| {
-            let output = processor.next(audio[index], OutputLayout::Mono);
-            audio[index] = output[0];
-        })
+        self.process_midi_into(audio.len(), midi, audio)
     }
 
     /// Processes planar stereo audio for Wasm `(offset, packedMessage)` word
@@ -417,11 +403,7 @@ impl Processor {
         right: &mut [i16],
         midi: ValidatedPackedMidi<'_, [u32; 2]>,
     ) {
-        self.process_validated_midi(input.len(), midi, |processor, index| {
-            let frame = processor.next(input[index], OutputLayout::Stereo);
-            left[index] = frame[0];
-            right[index] = frame[1];
-        });
+        self.process_validated(input.len(), midi, (input, left, right));
     }
 
     /// Processes in-place mono audio for Wasm `(offset, packedMessage)` word
@@ -432,11 +414,9 @@ impl Processor {
         audio: &mut [i16],
         midi: ValidatedPackedMidi<'_, [u32; 2]>,
     ) {
-        self.process_validated_midi(audio.len(), midi, |processor, index| {
-            let output = processor.next(audio[index], OutputLayout::Mono);
-            audio[index] = output[0];
-        });
+        self.process_validated(audio.len(), midi, audio);
     }
+
     /// Starts a tail with the current [`tail_frames`](Self::tail_frames)
     /// budget and returns that budget.
     ///
@@ -469,11 +449,7 @@ impl Processor {
     /// If the output is larger than the prepared block limit, the method
     /// returns [`Error::BlockTooLarge`] and does not change state or output.
     pub fn drain(&mut self, output: &mut [[i16; 2]]) -> Result<usize, Error> {
-        let count = self.drain_into(output.len(), OutputLayout::Stereo, |index, frame| {
-            output[index] = frame
-        })?;
-        output[count..].fill([0; 2]);
-        Ok(count)
+        self.drain_slice(output, OutputLayout::Stereo, std::convert::identity)
     }
 
     /// Renders the tail into separate output channels of equal size.
@@ -488,14 +464,7 @@ impl Processor {
     /// [`Error::BlockTooLarge`]. If either error occurs, the two channels and
     /// the drain state do not change.
     pub fn drain_planar(&mut self, left: &mut [i16], right: &mut [i16]) -> Result<usize, Error> {
-        Error::check_length(left.len(), right.len())?;
-        let count = self.drain_into(left.len(), OutputLayout::Stereo, |index, frame| {
-            left[index] = frame[0];
-            right[index] = frame[1];
-        })?;
-        left[count..].fill(0);
-        right[count..].fill(0);
-        Ok(count)
+        self.drain_planar_slices(left, right, std::convert::identity)
     }
 
     /// Renders the tail as mono PCM and returns the number of rendered frames.
@@ -512,11 +481,7 @@ impl Processor {
     /// If the output is larger than the prepared block limit, the method
     /// returns [`Error::BlockTooLarge`] before it changes output or state.
     pub fn drain_mono(&mut self, output: &mut [i16]) -> Result<usize, Error> {
-        let count = self.drain_into(output.len(), OutputLayout::Mono, |index, frame| {
-            output[index] = frame[0];
-        })?;
-        output[count..].fill(0);
-        Ok(count)
+        self.drain_slice(output, OutputLayout::Mono, |frame| frame[0])
     }
 
     /// Renders the next stereo tail frames as `f32` pairs and returns their
@@ -532,11 +497,7 @@ impl Processor {
     /// If the output is larger than the prepared block limit, the method
     /// returns [`Error::BlockTooLarge`] and does not change state or output.
     pub fn drain_f32(&mut self, output: &mut [[f32; 2]]) -> Result<usize, Error> {
-        let count = self.drain_into(output.len(), OutputLayout::Stereo, |index, frame| {
-            output[index] = frame.map(pcm_to_f32);
-        })?;
-        output[count..].fill([0.0; 2]);
-        Ok(count)
+        self.drain_slice(output, OutputLayout::Stereo, |frame| frame.map(pcm_to_f32))
     }
 
     /// Renders the tail into separate `f32` output channels of equal size.
@@ -555,14 +516,7 @@ impl Processor {
         left: &mut [f32],
         right: &mut [f32],
     ) -> Result<usize, Error> {
-        Error::check_length(left.len(), right.len())?;
-        let count = self.drain_into(left.len(), OutputLayout::Stereo, |index, frame| {
-            left[index] = pcm_to_f32(frame[0]);
-            right[index] = pcm_to_f32(frame[1]);
-        })?;
-        left[count..].fill(0.0);
-        right[count..].fill(0.0);
-        Ok(count)
+        self.drain_planar_slices(left, right, pcm_to_f32)
     }
 
     /// Renders the tail as mono `f32` audio and returns the number of rendered
@@ -579,27 +533,26 @@ impl Processor {
     /// If the output is larger than the prepared block limit, the method
     /// returns [`Error::BlockTooLarge`] before it changes output or state.
     pub fn drain_mono_f32(&mut self, output: &mut [f32]) -> Result<usize, Error> {
-        let count = self.drain_into(output.len(), OutputLayout::Mono, |index, frame| {
-            output[index] = pcm_to_f32(frame[0]);
-        })?;
-        output[count..].fill(0.0);
-        Ok(count)
+        self.drain_slice(output, OutputLayout::Mono, |frame| pcm_to_f32(frame[0]))
     }
 
-    /// Returns the finite tail budget for the current configuration.
+    /// Returns the finite tail budget in host frames for the current
+    /// configuration.
     ///
     /// This value is a configured limit. It is not the number of drain frames
     /// that are left, and it is not a measured decay time. It can include
     /// silence. It can also stop filter output that continues for a long
     /// time.
     pub fn tail_frames(&self) -> usize {
-        self.resynthesis
+        let core_tail = self
+            .resynthesis
             .tail_frames()
             .saturating_add(alien::tail_frames(self.config.alien))
-            .saturating_add(reverb::tail_frames(
-                self.preparation.sample_rate,
-                self.config.reverb,
-            ))
+            .saturating_add(reverb::tail_frames(self.core_rate, self.config.reverb));
+        match &self.resampler {
+            Some(resampler) => resampler.tail_frames(core_tail),
+            None => core_tail,
+        }
     }
 
     /// Returns the fixed sample rate and block limit.
@@ -627,13 +580,28 @@ impl Processor {
         self.config.control_activity()
     }
 
-    /// Returns the nominal resynthesis latency: 1,593 frames at both rates.
+    /// Returns the nominal latency in host frames.
     ///
-    /// The dry path also has a delay of 1,593 frames. Resampled voices, choir
+    /// At 44.1 kHz and 48 kHz, the value is 1,593 frames and the dry path has
+    /// the same delay. At other rates, the value scales the core delay to host
+    /// frames and adds the polyphase filter delay. Resampled voices, choir
     /// delays and effects have their own timing. Thus, this value does not
     /// align all paths.
     pub fn latency_frames(&self) -> usize {
-        resynthesis::LATENCY_FRAMES
+        match &self.resampler {
+            Some(resampler) => resampler.latency_frames(resynthesis::LATENCY_FRAMES),
+            None => resynthesis::LATENCY_FRAMES,
+        }
+    }
+
+    /// Scales a core pitch period to host samples at resampled rates.
+    fn scale_period_samples(&self, period_samples: f32) -> f32 {
+        if self.resampler.is_some() {
+            (f64::from(period_samples) * f64::from(self.preparation.sample_rate.as_u32())
+                / f64::from(self.core_rate.as_u32())) as f32
+        } else {
+            period_samples
+        }
     }
 
     /// Returns the pitch, output peak and frame count, and does not clear them.
@@ -643,9 +611,9 @@ impl Processor {
         let estimate = self.resynthesis.estimate();
         Feedback {
             resample_ratio: self.last_resample_ratio,
-            period_samples: estimate.period_samples,
+            period_samples: self.scale_period_samples(estimate.period_samples),
             frequency_hz: estimate.frequency_hz,
-            target_midi_note: self.resynthesis.target_note(),
+            target_midi_note: self.resynthesis.target_note(estimate),
             voiced: estimate.voiced,
             peak_level: self.peak as f32 / 32_768.0,
             processed_frames: self.frames,
@@ -668,21 +636,21 @@ impl Processor {
     /// [`take_telemetry`](Self::take_telemetry). The peak windows of the
     /// telemetry are independent of the peak window of [`Feedback`].
     pub fn telemetry(&self) -> Telemetry {
-        let estimate = self.resynthesis.estimate();
+        let feedback = self.feedback();
         let mut voice_ratios = [0.0; 16];
         let mut voice_gains = [0.0; 16];
         let voice_count = self.resynthesis.voices(&mut voice_ratios, &mut voice_gains);
         let (alien_loop, alien_phase) = self.alien.loop_state();
         Telemetry {
-            processed_frames: self.frames,
+            processed_frames: feedback.processed_frames,
             input_peak: self.input_peak as f32 / 32_768.0,
             output_peak: self.output_peaks.map(|peak| peak as f32 / 32_768.0),
             reverb_wet_peak: self.reverb.wet_peak(),
-            resample_ratio: self.last_resample_ratio,
-            period_samples: estimate.period_samples,
-            frequency_hz: estimate.frequency_hz,
-            target_midi_note: self.resynthesis.target_note(),
-            voiced: estimate.voiced,
+            resample_ratio: feedback.resample_ratio,
+            period_samples: feedback.period_samples,
+            frequency_hz: feedback.frequency_hz,
+            target_midi_note: feedback.target_midi_note,
+            voiced: feedback.voiced,
             clarity: self.resynthesis.clarity(),
             tracking: self.resynthesis.is_tracking(),
             voice_count,
@@ -731,7 +699,9 @@ impl Processor {
     /// analysis normalizes the signal energy. Scale them for a display.
     ///
     /// `max_frequency_hz` must be finite, more than zero and not more than
-    /// half of the sample rate. The two slices must have the same length.
+    /// half of the sample rate. If the sample rate is above the internal core
+    /// rate, the method writes zero for frequencies above half of the core
+    /// rate. The two slices must have the same length.
     ///
     /// Returns `Ok(true)` if the envelopes are valid. Returns `Ok(false)` and
     /// fills the two slices with zeros in these cases:
@@ -874,6 +844,9 @@ impl Processor {
     ///
     /// For a fully new state, make a new processor.
     pub fn reset(&mut self) {
+        if let Some(resampler) = &mut self.resampler {
+            resampler.reset();
+        }
         self.punch.reset();
         self.warm.reset();
         self.resynthesis.reset();
@@ -927,30 +900,12 @@ impl Processor {
         match event.into_inner() {
             ControlEvent::Configure(value) => self.apply_config(value),
             ControlEvent::Resynthesis(value) => {
-                let mut config = self.config;
-                config.resynthesis = value;
-                self.apply_config(config);
+                self.apply_stage(|config| config.resynthesis = value);
             }
-            ControlEvent::Punch(value) => {
-                let mut config = self.config;
-                config.punch = value;
-                self.apply_config(config);
-            }
-            ControlEvent::Warm(value) => {
-                let mut config = self.config;
-                config.warm = value;
-                self.apply_config(config);
-            }
-            ControlEvent::Alien(value) => {
-                let mut config = self.config;
-                config.alien = value;
-                self.apply_config(config);
-            }
-            ControlEvent::Reverb(value) => {
-                let mut config = self.config;
-                config.reverb = value;
-                self.apply_config(config);
-            }
+            ControlEvent::Punch(value) => self.apply_stage(|config| config.punch = value),
+            ControlEvent::Warm(value) => self.apply_stage(|config| config.warm = value),
+            ControlEvent::Alien(value) => self.apply_stage(|config| config.alien = value),
+            ControlEvent::Reverb(value) => self.apply_stage(|config| config.reverb = value),
             ControlEvent::OutputGain(value) => {
                 self.config.output_gain = value;
                 self.drain_remaining = None;
@@ -960,6 +915,14 @@ impl Processor {
             ControlEvent::CorrectionMidi(event) => self.resynthesis.apply_correction_midi(event),
             ControlEvent::Reset => self.reset(),
         }
+    }
+
+    /// Copies the active configuration, updates one stage and applies the
+    /// result.
+    fn apply_stage(&mut self, update: impl FnOnce(&mut ProcessorConfig)) {
+        let mut config = self.config;
+        update(&mut config);
+        self.apply_config(config);
     }
 
     /// Updates one validated scalar parameter, cancels an active drain and
@@ -1086,13 +1049,8 @@ impl Processor {
         self.drain_remaining = None;
     }
 
-    /// Renders one frame through the full chain and updates the peak meters.
-    ///
-    /// Resynthesis produces Q14 audio. Output gain is Q8. The gain product
-    /// uses `i64` arithmetic before the symmetric `-32767..=32767` PCM clamp.
-    /// In the mono layout, the downmix occurs before the peak measurement.
-    fn next(&mut self, mut input: i16, layout: OutputLayout) -> [i16; 2] {
-        self.input_peak = self.input_peak.max((input as i32).abs());
+    /// Renders one core frame through the stages without host meter updates.
+    fn next_core(&mut self, mut input: i16, layout: OutputLayout) -> [i16; 2] {
         if self.config.punch.enabled {
             input = self.punch.process_sample(input, &mut self.numeric);
         }
@@ -1104,9 +1062,15 @@ impl Processor {
         let alien = self.alien.process_sample(voice);
         let reverb = self.reverb.process_sample(alien, layout);
         let gain = (self.config.output_gain as f64 * 256.0) as i64;
-        let mut result = reverb.map(|sample| {
+        reverb.map(|sample| {
             (((i64::from(sample.to_bits()) * gain) >> 8) << 1).clamp(-32767, 32767) as i16
-        });
+        })
+    }
+
+    /// Applies an optional mono downmix and updates the output peaks and frame
+    /// count.
+    #[inline]
+    fn record_output(&mut self, mut result: [i16; 2], layout: OutputLayout) -> [i16; 2] {
         if matches!(layout, OutputLayout::Mono) {
             let mono = downmix(result);
             result = [mono, mono];
@@ -1122,57 +1086,179 @@ impl Processor {
         result
     }
 
+    /// Renders one frame through the full chain and updates the peak meters.
+    ///
+    /// Resynthesis produces Q14 audio. Output gain is Q8. The gain product
+    /// uses `i64` arithmetic before the symmetric `-32767..=32767` PCM clamp.
+    /// In the mono layout, the downmix occurs before the peak measurement.
+    fn next(&mut self, input: i16, layout: OutputLayout) -> [i16; 2] {
+        self.input_peak = self.input_peak.max((input as i32).abs());
+        let result = self.next_core(input, layout);
+        self.record_output(result, layout)
+    }
+
+    /// Runs the core stages across `core_count` resampled input frames.
+    fn render_core_frames(&mut self, core_count: usize, layout: OutputLayout) {
+        for index in 0..core_count {
+            let sample = self
+                .resampler
+                .as_ref()
+                .expect("resampler active")
+                .core_input[index];
+            let frame = self.next_core(sample, layout);
+            self.resampler
+                .as_mut()
+                .expect("resampler active")
+                .core_output[index] = frame;
+        }
+    }
+
+    /// Resamples `start..end` from `block` and runs the core stages on those
+    /// frames.
+    fn run_resampled_core<B: BlockBuffer>(&mut self, block: &B, start: usize, end: usize) -> usize {
+        let mut input_peak = self.input_peak;
+        let core_count = self
+            .resampler
+            .as_mut()
+            .expect("resampler active")
+            .resample_input(end - start, |offset| {
+                let sample = block.sample(start + offset);
+                input_peak = input_peak.max(i32::from(sample).abs());
+                sample
+            });
+        self.input_peak = input_peak;
+        self.render_core_frames(core_count, B::LAYOUT);
+        core_count
+    }
+
+    /// Resamples the current `core_output` prefix to `host_frames` frames and
+    /// updates the output peaks and the frame count.
+    fn finish_resampled_output(
+        &mut self,
+        core_count: usize,
+        host_frames: usize,
+        layout: OutputLayout,
+        mut write: impl FnMut(usize, [i16; 2]),
+    ) {
+        let mut peak = self.peak;
+        let mut output_peaks = self.output_peaks;
+        let mut frames = self.frames;
+        self.resampler
+            .as_mut()
+            .expect("resampler active")
+            .resample_output(core_count, host_frames, |index, mut frame| {
+                if matches!(layout, OutputLayout::Mono) {
+                    let mono = downmix(frame);
+                    frame = [mono, mono];
+                }
+                peak = peak
+                    .max(i32::from(frame[0]).abs())
+                    .max(i32::from(frame[1]).abs());
+                for (channel_peak, sample) in output_peaks.iter_mut().zip(frame) {
+                    *channel_peak = (*channel_peak).max(i32::from(sample).abs());
+                }
+                frames = frames.saturating_add(1);
+                write(index, frame);
+            });
+        self.peak = peak;
+        self.output_peaks = output_peaks;
+        self.frames = frames;
+    }
+
     /// Checks the block, applies all controls at each offset and renders each
     /// frame.
     ///
-    /// A callback reads the input sample and writes the output for its buffer
+    /// `block` reads the mono input and writes the output for its buffer
     /// layout.
-    fn process_into(
+    fn process_into<B: BlockBuffer>(
         &mut self,
         frames: usize,
         events: &[TimedEvent],
-        mut render: impl FnMut(&mut Self, usize),
+        block: B,
     ) -> Result<(), Error> {
-        let mut events = self.validate(frames, events)?;
+        let events = self.validate(frames, events)?;
+        self.process_validated(frames, events, block);
+        Ok(())
+    }
+
+    /// Applies validated events at each offset and renders each frame at the
+    /// host rate or through the resampler.
+    fn process_validated<E: EventCursor, B: BlockBuffer>(
+        &mut self,
+        frames: usize,
+        mut events: E,
+        mut block: B,
+    ) {
         self.drain_remaining = None;
-        for index in 0..frames {
-            while let Some(event) = events.next_at(index) {
+        if self.resampler.is_none() {
+            for index in 0..frames {
+                while let Some(event) = events.next_at(index) {
+                    self.apply(event);
+                }
+                let frame = self.next(block.sample(index), B::LAYOUT);
+                block.write(index, frame);
+            }
+            return;
+        }
+        let mut cursor = 0;
+        while cursor < frames {
+            while let Some(event) = events.next_at(cursor) {
                 self.apply(event);
             }
-            render(self, index);
+            let end = events.peek_offset().unwrap_or(frames);
+            let core_count = self.run_resampled_core(&block, cursor, end);
+            self.finish_resampled_output(core_count, end - cursor, B::LAYOUT, |index, frame| {
+                block.write(cursor + index, frame);
+            });
+            cursor = end;
         }
-        Ok(())
     }
 
     /// Checks the block and packed MIDI controls, applies MIDI events at each
     /// offset and renders each frame.
-    fn process_midi_into<T: PackedMidiRecord>(
+    fn process_midi_into<T: PackedMidiRecord, B: BlockBuffer>(
         &mut self,
         frames: usize,
         midi: &[T],
-        render: impl FnMut(&mut Self, usize),
+        block: B,
     ) -> Result<(), Error> {
         self.check_block(frames)?;
         let midi = ValidatedPackedMidi::new(midi, frames)?;
-        self.process_validated_midi(frames, midi, render);
+        self.process_validated(frames, midi, block);
         Ok(())
     }
 
-    /// Applies validated packed MIDI events at each offset and renders each
-    /// frame.
-    fn process_validated_midi<T: PackedMidiRecord>(
+    /// Renders tail frames into one slice and writes zeros in the unused
+    /// frames.
+    fn drain_slice<T: Copy + Default>(
         &mut self,
-        frames: usize,
-        mut midi: ValidatedPackedMidi<'_, T>,
-        mut render: impl FnMut(&mut Self, usize),
-    ) {
-        self.drain_remaining = None;
-        for index in 0..frames {
-            while let Some(event) = midi.next_at(index) {
-                self.apply(event);
-            }
-            render(self, index);
-        }
+        output: &mut [T],
+        layout: OutputLayout,
+        from_frame: impl Fn([i16; 2]) -> T,
+    ) -> Result<usize, Error> {
+        let count = self.drain_into(output.len(), layout, |index, frame| {
+            output[index] = from_frame(frame);
+        })?;
+        output[count..].fill(T::default());
+        Ok(count)
+    }
+
+    /// Checks the channel lengths, renders stereo tail frames and writes zeros
+    /// in the unused samples.
+    fn drain_planar_slices<T: Copy + Default>(
+        &mut self,
+        left: &mut [T],
+        right: &mut [T],
+        from_pcm: impl Fn(i16) -> T,
+    ) -> Result<usize, Error> {
+        Error::check_length(left.len(), right.len())?;
+        let count = self.drain_into(left.len(), OutputLayout::Stereo, |index, frame| {
+            left[index] = from_pcm(frame[0]);
+            right[index] = from_pcm(frame[1]);
+        })?;
+        left[count..].fill(T::default());
+        right[count..].fill(T::default());
+        Ok(count)
     }
 
     /// Renders only the budget that is left. The caller writes zeros in the
@@ -1191,8 +1277,18 @@ impl Processor {
         self.check_block(frames)?;
         let count = self.drain_remaining.unwrap_or(0).min(frames);
         self.resynthesis.set_aspiration_muted(true);
-        for index in 0..count {
-            write(index, self.next(0, layout));
+        if self.resampler.is_none() {
+            for index in 0..count {
+                write(index, self.next(0, layout));
+            }
+        } else if count > 0 {
+            let core_count = self
+                .resampler
+                .as_mut()
+                .expect("resampler active")
+                .resample_silence(count);
+            self.render_core_frames(core_count, layout);
+            self.finish_resampled_output(core_count, count, layout, write);
         }
         self.resynthesis.set_aspiration_muted(false);
         if let Some(remaining) = self.drain_remaining {
@@ -1222,6 +1318,104 @@ fn pcm_from_f32(sample: f32) -> i16 {
 /// Divides one 16-bit PCM sample by `32768.0`.
 fn pcm_to_f32(sample: i16) -> f32 {
     f32::from(sample) / 32_768.0
+}
+
+/// Reads the mono input and writes the output frames for one buffer layout.
+trait BlockBuffer {
+    /// The stereo or mono output layout for the downmix and the peak meters.
+    const LAYOUT: OutputLayout;
+
+    /// Returns the quantized mono input sample at `index`.
+    fn sample(&self, index: usize) -> i16;
+
+    /// Writes one output frame at `index`.
+    fn write(&mut self, index: usize, frame: [i16; 2]);
+}
+
+impl BlockBuffer for (&[i16], &mut [[i16; 2]]) {
+    const LAYOUT: OutputLayout = OutputLayout::Stereo;
+
+    #[inline]
+    fn sample(&self, index: usize) -> i16 {
+        self.0[index]
+    }
+
+    #[inline]
+    fn write(&mut self, index: usize, frame: [i16; 2]) {
+        self.1[index] = frame;
+    }
+}
+
+impl BlockBuffer for (&[i16], &mut [i16], &mut [i16]) {
+    const LAYOUT: OutputLayout = OutputLayout::Stereo;
+
+    #[inline]
+    fn sample(&self, index: usize) -> i16 {
+        self.0[index]
+    }
+
+    #[inline]
+    fn write(&mut self, index: usize, frame: [i16; 2]) {
+        self.1[index] = frame[0];
+        self.2[index] = frame[1];
+    }
+}
+
+impl BlockBuffer for &mut [i16] {
+    const LAYOUT: OutputLayout = OutputLayout::Mono;
+
+    #[inline]
+    fn sample(&self, index: usize) -> i16 {
+        self[index]
+    }
+
+    #[inline]
+    fn write(&mut self, index: usize, frame: [i16; 2]) {
+        self[index] = frame[0];
+    }
+}
+
+impl BlockBuffer for (&[f32], &mut [[f32; 2]]) {
+    const LAYOUT: OutputLayout = OutputLayout::Stereo;
+
+    #[inline]
+    fn sample(&self, index: usize) -> i16 {
+        pcm_from_f32(self.0[index])
+    }
+
+    #[inline]
+    fn write(&mut self, index: usize, frame: [i16; 2]) {
+        self.1[index] = frame.map(pcm_to_f32);
+    }
+}
+
+impl BlockBuffer for (&[f32], &mut [f32], &mut [f32]) {
+    const LAYOUT: OutputLayout = OutputLayout::Stereo;
+
+    #[inline]
+    fn sample(&self, index: usize) -> i16 {
+        pcm_from_f32(self.0[index])
+    }
+
+    #[inline]
+    fn write(&mut self, index: usize, frame: [i16; 2]) {
+        self.1[index] = pcm_to_f32(frame[0]);
+        self.2[index] = pcm_to_f32(frame[1]);
+    }
+}
+
+impl BlockBuffer for &mut [f32] {
+    const LAYOUT: OutputLayout = OutputLayout::Mono;
+
+    #[inline]
+    fn sample(&self, index: usize) -> i16 {
+        pcm_from_f32(self[index])
+    }
+
+    #[inline]
+    fn write(&mut self, index: usize, frame: [i16; 2]) {
+        self[index] = pcm_to_f32(frame[0]);
+    }
 }
 
 /// A snapshot of the pitch analysis and the output level that you can copy.
@@ -1294,7 +1488,8 @@ pub struct Feedback {
     /// The count saturates at `u64::MAX`. Drain completion resets it in the
     /// last drain call.
     pub processed_frames: u64,
-    /// The nominal resynthesis latency, as [`Processor::latency_frames`] gives.
+    /// The nominal latency in host frames, as [`Processor::latency_frames`]
+    /// gives.
     #[cfg_attr(
         all(feature = "wasm", target_arch = "wasm32"),
         serde(serialize_with = "crate::wasm::serialize_frame_count"),
@@ -1466,8 +1661,7 @@ impl Telemetry {
     /// If `voice_count` is more than 16, this method limits the slice length
     /// to 16.
     pub fn active_voice_ratios(&self) -> &[f32] {
-        let count = usize::from(self.voice_count).min(self.voice_ratios.len());
-        &self.voice_ratios[..count]
+        self.active_voice_slice(&self.voice_ratios)
     }
 
     /// Returns the linear gains of the active voices, from `0` to
@@ -1476,7 +1670,12 @@ impl Telemetry {
     /// If `voice_count` is more than 16, this method limits the slice length
     /// to 16.
     pub fn active_voice_gains(&self) -> &[f32] {
-        let count = usize::from(self.voice_count).min(self.voice_gains.len());
-        &self.voice_gains[..count]
+        self.active_voice_slice(&self.voice_gains)
+    }
+
+    /// Limits a 16-voice array to [`voice_count`](Self::voice_count) entries.
+    fn active_voice_slice<'a>(&self, values: &'a [f32; 16]) -> &'a [f32] {
+        let count = usize::from(self.voice_count).min(values.len());
+        &values[..count]
     }
 }
