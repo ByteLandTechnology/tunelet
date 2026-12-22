@@ -4,11 +4,11 @@
 //! the correction and control steps that are due. The raw input, the tracked
 //! periods and the correction ratios use the same history cursor.
 //!
-//! The source comes from a fixed overlap buffer. If formants are enabled,
-//! this buffer holds the output of the formant inverse analysis. If not,
-//! it holds the raw input. Voice readers read this source at fractional
-//! positions. If the shift is upward, prepared low-pass filters also
-//! change the source.
+//! In standard latency mode, the source comes from a fixed overlap buffer. In
+//! low-latency mode, the source uses the current frame directly. If formants
+//! are enabled, the source holds the output of the formant inverse analysis.
+//! If not, it holds the raw input. Voice readers read this source at
+//! fractional positions, after the prepared upward-shift filters.
 //!
 //! Choir renders the lead voice first. Then it makes delayed secondary voices
 //! with drift from the lead history. Harmony renders the lead voice and four
@@ -16,8 +16,9 @@
 //! voices are mixed.
 //!
 //! A reader jumps by one pitch period to stay in a range behind the writer.
-//! The choir lead uses a crossfade across these jumps. Harmonic modulation
-//! applies to the wet mix. Then the code blends in a delayed dry signal.
+//! All active Choir and Harmony voices use a crossfade across these jumps.
+//! Harmonic modulation applies to the wet mix. Then the code adds a delayed
+//! dry signal.
 //!
 //! Audio, reader positions and pitch ratios use Q14. Periods use Q6, harmony
 //! gains use Q12 and the dry mix uses Q8. Some of these units use the same
@@ -28,19 +29,21 @@
 //! - The order of the fixed-point arithmetic.
 
 pub(crate) mod history;
+mod vibrato;
 
 use crate::error::{check_count, check_range};
 use crate::filter::{Biquad, Design};
-use crate::formant::{Formant, FormantConfig, ANALYSIS_FRAMES};
-use crate::harmony::{HarmonyConfig, HarmonyState, HARMONY_VOICES};
+use crate::formant::{Formant, FormantConfig, FormantConfigPatch, ANALYSIS_FRAMES};
+use crate::harmony::{HarmonyConfig, HarmonyConfigPatch, HarmonyState, HARMONY_VOICES};
 use crate::midi::MidiEvent;
 use crate::numeric::fixed::{Q12, Q14, Q6, Q8};
 use crate::numeric::{clamp_i32, quadratic, ring, NumericContext, HISTORY};
 use crate::pitch::tracker::PitchTracker;
-use crate::pitch::{PitchConfig, PitchEstimate};
-use crate::scale::{CorrectionTable, NoteMask};
+use crate::pitch::{PitchConfig, PitchConfigPatch, PitchEstimate};
+use crate::scale::{CorrectionMidiMode, CorrectionTable, NoteMask};
 use crate::{Error, SampleRate};
 use history::{clear_dirty_ring, prepare_history, record_history};
+use vibrato::PeriodFilter;
 
 /// The method that resynthesis uses to render its voices.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -58,25 +61,51 @@ pub enum MultiVoiceMode {
     Harmony,
 }
 
+/// The latency and lookahead mode of resynthesis and formant analysis.
+///
+/// A change to this mode resets the resynthesis audio histories and the stages
+/// after resynthesis.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+#[cfg_attr(
+    all(feature = "wasm", target_arch = "wasm32"),
+    derive(serde::Serialize, serde::Deserialize, tsify::Tsify),
+    serde(rename_all = "camelCase")
+)]
+pub enum LatencyMode {
+    /// A nominal resynthesis and dry delay of 1,593 frames, with a
+    /// 1,543-frame source buffer. This is the default.
+    #[default]
+    Standard,
+    /// A causal nominal resynthesis and dry delay of 50 frames, with zero
+    /// source delay.
+    LowLatency,
+}
+
 /// The controls for pitch-class correction, with target selection in the
 /// period domain.
 ///
 /// Correction is enabled by default, with all chromatic notes, a retune time
-/// of zero, zero humanize and zero flex-tune. Target selection and the
-/// smoothing of the correction ratio occur at each update of the pitch
-/// tracking. When a period is tracked, this update usually occurs every five
-/// frames. If the active note table is empty or correction is disabled, the
-/// ratio moves toward 1.0 with `retune_ms`.
+/// of zero, zero humanize, zero flex-tune, zero vibrato preservation,
+/// momentary MIDI mode and a pitch-bend range of two semitones. Target
+/// selection and the smoothing of the correction ratio occur at each update of
+/// the pitch tracking. When a period is tracked, this update usually occurs
+/// every five frames. If the active note table is empty or correction is
+/// disabled, the ratio moves toward 1.0 with `retune_ms`.
 ///
-/// While at least one key in 0..=127 is held, correction MIDI replaces the
-/// active note table. It does not change this configuration. When all keys
-/// release, on All Notes Off or on reset, the configured `notes` load again.
-/// A change to `notes` or to `enabled` also loads the configured mask again.
-/// Reset releases the correction keys 0..=127.
+/// Correction MIDI replaces the active note table. It does not change this
+/// configuration. The sustain pedal holds released keys, and pitch bend scales
+/// the target ratio. In [`CorrectionMidiMode::Momentary`], when all keys in
+/// 0..=127 release, the configured `notes` load again. In
+/// [`CorrectionMidiMode::Latch`], a chord stays active until
+/// [`MidiEvent::AllNotesOff`], a reset or a scale change. A change to `notes`
+/// or to `enabled` also loads the configured mask again. Reset releases the
+/// correction keys 0..=127 and clears sustain, pitch bend and any latched
+/// chord.
 ///
-/// Construction loads the configured `notes` mask with the periods for the
-/// prepared sample rate. Later changes to `notes`, to `enabled` or from
-/// correction MIDI also use the periods for the prepared sample rate.
+/// Construction and reset load the configured `notes` mask with the periods
+/// for the prepared sample rate. Later changes to `notes`, to `enabled` or
+/// from correction MIDI also use the periods for the prepared sample rate.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 #[cfg_attr(
@@ -94,9 +123,10 @@ pub struct CorrectionConfig {
     /// The configured target pitch classes. The default is
     /// [`NoteMask::CHROMATIC`].
     ///
-    /// All boolean masks are valid. Held keys from correction MIDI replace the
-    /// active table. When all keys release, or if this mask or `enabled`
-    /// changes, this mask loads again.
+    /// All boolean masks are valid. Correction MIDI can replace the active
+    /// table. In [`CorrectionMidiMode::Momentary`], when all keys release,
+    /// this mask loads again. In [`CorrectionMidiMode::Latch`], All Notes Off,
+    /// a reset or a change to this mask or `enabled` loads it again.
     pub notes: NoteMask,
     /// The half-life of the smoothing in milliseconds, 0..=400. The default
     /// is 0.
@@ -135,6 +165,44 @@ pub struct CorrectionConfig {
         tsify(optional, type = "number | undefined")
     )]
     pub flex_tune: f32,
+    /// The fraction of 4 Hz to 8 Hz vibrato that bypasses correction, without
+    /// a unit, 0..=1. The default is 0.
+    ///
+    /// Zero applies full correction to the vibrato. A value of 1 keeps the
+    /// 4 Hz to 8 Hz vibrato while the mean pitch moves to the active target
+    /// note. In JavaScript, the field is optional and an absent or `undefined`
+    /// value gives 0.
+    #[cfg_attr(
+        all(feature = "wasm", target_arch = "wasm32"),
+        serde(default, deserialize_with = "deserialize_zero_f32"),
+        tsify(optional, type = "number | undefined")
+    )]
+    pub vibrato_preserve: f32,
+    /// How [`crate::ControlEvent::CorrectionMidi`] keeps or releases notes.
+    ///
+    /// The default is [`CorrectionMidiMode::Momentary`]. In JavaScript, the
+    /// field is optional and an absent or `undefined` value gives the default.
+    #[cfg_attr(
+        all(feature = "wasm", target_arch = "wasm32"),
+        serde(default, deserialize_with = "crate::harmony::deserialize_default"),
+        tsify(optional, type = "CorrectionMidiMode | undefined")
+    )]
+    pub midi_mode: CorrectionMidiMode,
+    /// The maximum pitch bend in semitones, 0..=24. The default is 2.
+    ///
+    /// A [`MidiEvent::PitchBend`] value of -8192 lowers the target pitch by
+    /// this range, and 8191 raises it by this range. Zero disables pitch bend.
+    /// In JavaScript, the field is optional and an absent or `undefined` value
+    /// gives the default.
+    #[cfg_attr(
+        all(feature = "wasm", target_arch = "wasm32"),
+        serde(
+            default = "default_pitch_bend_semitones",
+            deserialize_with = "deserialize_pitch_bend_semitones"
+        ),
+        tsify(optional, type = "number | undefined")
+    )]
+    pub pitch_bend_semitones: f32,
 }
 
 /// Decodes an optional correction control and maps an absent value to 0.
@@ -146,6 +214,21 @@ fn deserialize_zero_f32<'de, D: serde::Deserializer<'de>>(
     Ok(Option::<f32>::deserialize(deserializer)?.unwrap_or(0.0))
 }
 
+/// The default pitch-bend range in semitones.
+#[cfg(all(feature = "wasm", target_arch = "wasm32"))]
+fn default_pitch_bend_semitones() -> f32 {
+    2.0
+}
+
+/// Decodes an optional pitch-bend range and maps an absent value to 2.
+#[cfg(all(feature = "wasm", target_arch = "wasm32"))]
+fn deserialize_pitch_bend_semitones<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<f32, D::Error> {
+    use serde::Deserialize;
+    Ok(Option::<f32>::deserialize(deserializer)?.unwrap_or_else(default_pitch_bend_semitones))
+}
+
 impl Default for CorrectionConfig {
     fn default() -> Self {
         Self {
@@ -154,6 +237,9 @@ impl Default for CorrectionConfig {
             retune_ms: 0.0,
             humanize: 0.0,
             flex_tune: 0.0,
+            vibrato_preserve: 0.0,
+            midi_mode: CorrectionMidiMode::default(),
+            pitch_bend_semitones: 2.0,
         }
     }
 }
@@ -161,10 +247,10 @@ impl Default for CorrectionConfig {
 impl CorrectionConfig {
     /// Validates all fields, also if correction is disabled.
     ///
-    /// All values of `enabled` and `notes` are valid. `retune_ms`, `humanize`
-    /// and `flex_tune` must be finite and in their documented inclusive ranges.
-    /// Validation does not clamp values. It does not change the state of the
-    /// processor.
+    /// All values of `enabled`, `notes` and `midi_mode` are valid. `retune_ms`,
+    /// `humanize`, `flex_tune`, `vibrato_preserve` and `pitch_bend_semitones`
+    /// must be finite and in their documented inclusive ranges. Validation does
+    /// not clamp values. It does not change the state of the processor.
     ///
     /// # Errors
     ///
@@ -173,7 +259,9 @@ impl CorrectionConfig {
     pub fn validate(self) -> Result<(), Error> {
         validate_retune_ms(self.retune_ms)?;
         validate_humanize(self.humanize)?;
-        validate_flex_tune(self.flex_tune)
+        validate_flex_tune(self.flex_tune)?;
+        validate_vibrato_preserve(self.vibrato_preserve)?;
+        validate_pitch_bend_semitones(self.pitch_bend_semitones)
     }
 }
 
@@ -192,6 +280,147 @@ pub(crate) fn validate_flex_tune(flex_tune: f32) -> Result<(), Error> {
     check_range("resynthesis.correction.flex_tune", flex_tune, 0.0, 1.0)
 }
 
+/// Checks the range of the vibrato preservation fraction.
+fn validate_vibrato_preserve(vibrato_preserve: f32) -> Result<(), Error> {
+    check_range(
+        "resynthesis.correction.vibrato_preserve",
+        vibrato_preserve,
+        0.0,
+        1.0,
+    )
+}
+
+/// Checks the range of the correction pitch-bend limit.
+fn validate_pitch_bend_semitones(pitch_bend_semitones: f32) -> Result<(), Error> {
+    check_range(
+        "resynthesis.correction.pitch_bend_semitones",
+        pitch_bend_semitones,
+        0.0,
+        24.0,
+    )
+}
+
+/// Optional changes to [`CorrectionConfig`].
+///
+/// Each `None` field keeps its active value on the processor.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[non_exhaustive]
+#[cfg_attr(
+    all(feature = "wasm", target_arch = "wasm32"),
+    derive(serde::Serialize, serde::Deserialize, tsify::Tsify),
+    serde(default, rename_all = "camelCase")
+)]
+pub struct CorrectionConfigPatch {
+    /// Enables the selection of correction targets (`true` or `false`).
+    #[cfg_attr(
+        all(feature = "wasm", target_arch = "wasm32"),
+        serde(skip_serializing_if = "Option::is_none"),
+        tsify(optional, type = "boolean | undefined")
+    )]
+    pub enabled: Option<bool>,
+    /// The configured target pitch classes (`NoteMask`).
+    #[cfg_attr(
+        all(feature = "wasm", target_arch = "wasm32"),
+        serde(skip_serializing_if = "Option::is_none"),
+        tsify(optional, type = "NoteMask | undefined")
+    )]
+    pub notes: Option<NoteMask>,
+    /// The half-life of the ratio in milliseconds, 0..=400.
+    #[cfg_attr(
+        all(feature = "wasm", target_arch = "wasm32"),
+        serde(skip_serializing_if = "Option::is_none"),
+        tsify(optional, type = "number | undefined")
+    )]
+    pub retune_ms: Option<f32>,
+    /// The relaxation on sustained notes without a unit, 0..=1.
+    #[cfg_attr(
+        all(feature = "wasm", target_arch = "wasm32"),
+        serde(skip_serializing_if = "Option::is_none"),
+        tsify(optional, type = "number | undefined")
+    )]
+    pub humanize: Option<f32>,
+    /// The outer soft-zone width of each target bin without a unit, 0..=1.
+    #[cfg_attr(
+        all(feature = "wasm", target_arch = "wasm32"),
+        serde(skip_serializing_if = "Option::is_none"),
+        tsify(optional, type = "number | undefined")
+    )]
+    pub flex_tune: Option<f32>,
+    /// The fraction of vibrato that bypasses correction, 0..=1.
+    #[cfg_attr(
+        all(feature = "wasm", target_arch = "wasm32"),
+        serde(skip_serializing_if = "Option::is_none"),
+        tsify(optional, type = "number | undefined")
+    )]
+    pub vibrato_preserve: Option<f32>,
+    /// How correction MIDI keeps or releases notes (`CorrectionMidiMode`).
+    #[cfg_attr(
+        all(feature = "wasm", target_arch = "wasm32"),
+        serde(skip_serializing_if = "Option::is_none"),
+        tsify(optional, type = "CorrectionMidiMode | undefined")
+    )]
+    pub midi_mode: Option<CorrectionMidiMode>,
+    /// The maximum pitch bend in semitones, 0..=24.
+    #[cfg_attr(
+        all(feature = "wasm", target_arch = "wasm32"),
+        serde(skip_serializing_if = "Option::is_none"),
+        tsify(optional, type = "number | undefined")
+    )]
+    pub pitch_bend_semitones: Option<f32>,
+}
+
+impl CorrectionConfigPatch {
+    /// Checks all supplied fields and does not change the processor state.
+    pub(crate) fn validate(self) -> Result<(), Error> {
+        if let Some(retune_ms) = self.retune_ms {
+            validate_retune_ms(retune_ms)?;
+        }
+        if let Some(humanize) = self.humanize {
+            validate_humanize(humanize)?;
+        }
+        if let Some(flex_tune) = self.flex_tune {
+            validate_flex_tune(flex_tune)?;
+        }
+        if let Some(vibrato_preserve) = self.vibrato_preserve {
+            validate_vibrato_preserve(vibrato_preserve)?;
+        }
+        if let Some(pitch_bend_semitones) = self.pitch_bend_semitones {
+            validate_pitch_bend_semitones(pitch_bend_semitones)?;
+        }
+        Ok(())
+    }
+
+    /// Validates all supplied fields and writes them into `config`.
+    pub(crate) fn apply_to(self, config: &mut CorrectionConfig) -> Result<(), Error> {
+        self.validate()?;
+        if let Some(enabled) = self.enabled {
+            config.enabled = enabled;
+        }
+        if let Some(notes) = self.notes {
+            config.notes = notes;
+        }
+        if let Some(retune_ms) = self.retune_ms {
+            config.retune_ms = retune_ms;
+        }
+        if let Some(humanize) = self.humanize {
+            config.humanize = humanize;
+        }
+        if let Some(flex_tune) = self.flex_tune {
+            config.flex_tune = flex_tune;
+        }
+        if let Some(vibrato_preserve) = self.vibrato_preserve {
+            config.vibrato_preserve = vibrato_preserve;
+        }
+        if let Some(midi_mode) = self.midi_mode {
+            config.midi_mode = midi_mode;
+        }
+        if let Some(pitch_bend_semitones) = self.pitch_bend_semitones {
+            config.pitch_bend_semitones = pitch_bend_semitones;
+        }
+        Ok(())
+    }
+}
+
 /// The controls for pitch correction, pitch shift, voice arrangement and
 /// formants.
 ///
@@ -202,15 +431,17 @@ pub(crate) fn validate_flex_tune(flex_tune: f32) -> Result<(), Error> {
 /// - No harmonic modulation.
 /// - No dry mix.
 /// - No stereo pan.
+/// - Standard latency mode.
 ///
 /// Validation applies to all controls, also when their stage or voice mode
 /// is not active.
 ///
 /// The dry path takes the audio after Punch and Warm and delays it by 1,593
-/// frames. At unity pitch and zero choir delay, the wet voices have the same
-/// nominal delay. Resampled voices and choir delays use different delays.
-/// After this stage, the two paths go through Alien, reverb and the final
-/// output gain.
+/// frames in [`LatencyMode::Standard`] or 50 frames in
+/// [`LatencyMode::LowLatency`]. At unity pitch and zero choir delay, the wet
+/// voices have the same nominal delay. Resampled voices and choir delays use
+/// different delays. After this stage, the two paths go through Alien,
+/// reverb and the final output gain.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 #[cfg_attr(
@@ -268,8 +499,9 @@ pub struct ResynthesisConfig {
     /// Enables a stereo pan for each voice. The default is `false`.
     ///
     /// This value is independent of the buffer layout of the process method.
-    /// A change to this value resets some audio histories and the feedback.
-    /// [`crate::Processor::set_config`] gives the details.
+    /// A change to this value ramps the voice pan weights over 256 frames and
+    /// keeps the audio histories. [`crate::Processor::set_config`] gives the
+    /// details.
     pub stereo_output: bool,
     /// The controls for the four harmony voices. The default is MIDI-channel
     /// allocation.
@@ -292,9 +524,10 @@ pub struct ResynthesisConfig {
     /// The dry fraction at the resynthesis stage, 0..=1. The default is 0.
     ///
     /// The code truncates this value to Q8. The wet weight is 1.0 minus the
-    /// Q8 dry weight. The dry path starts after Punch and Warm and has a
-    /// delay of 1,593 frames. Alien, reverb and the output gain still occur
-    /// after this stage.
+    /// Q8 dry weight. The dry path starts after Punch and Warm. Its delay is
+    /// 1,593 frames in [`LatencyMode::Standard`] and 50 frames in
+    /// [`LatencyMode::LowLatency`]. Alien, reverb and the output gain still
+    /// occur after this stage.
     pub dry_mix: f32,
     /// The seed for choir drift and aspiration, which use the same stream.
     /// The default is `0x1234_abcd`.
@@ -302,9 +535,32 @@ pub struct ResynthesisConfig {
     /// Only the low 32 bits select the sequence. If a configuration change
     /// gives a different 64-bit value, the processor starts the stream again
     /// from the low 32 bits. This is also true for a change to only the high
-    /// bits. Reset keeps the current position in the stream. The enabled
+    /// bits. A reset starts the stream again from the low 32 bits. The enabled
     /// stages set the number of random values that the code reads.
     pub random_seed: u64,
+    /// The latency and formant analysis mode. The default is
+    /// [`LatencyMode::Standard`].
+    ///
+    /// [`LatencyMode::LowLatency`] bypasses the 1,543-frame overlap buffer and
+    /// uses causal formant analysis. A change to this field resets the audio
+    /// histories and the feedback state. In JavaScript, the field is optional
+    /// and an absent or `undefined` value gives the default.
+    #[cfg_attr(
+        all(feature = "wasm", target_arch = "wasm32"),
+        serde(default, deserialize_with = "deserialize_latency_mode"),
+        tsify(optional, type = "LatencyMode | undefined")
+    )]
+    pub latency_mode: LatencyMode,
+}
+
+/// Decodes an optional latency mode and maps an absent value to
+/// [`LatencyMode::Standard`].
+#[cfg(all(feature = "wasm", target_arch = "wasm32"))]
+fn deserialize_latency_mode<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<LatencyMode, D::Error> {
+    use serde::Deserialize;
+    Ok(Option::<LatencyMode>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 impl Default for ResynthesisConfig {
@@ -325,6 +581,7 @@ impl Default for ResynthesisConfig {
             harmonic_modulation: 0.0,
             dry_mix: 0.0,
             random_seed: 0x1234_abcd,
+            latency_mode: LatencyMode::Standard,
         }
     }
 }
@@ -408,6 +665,234 @@ pub(crate) fn validate_dry_mix(dry_mix: f32) -> Result<(), Error> {
     check_range("resynthesis.dry_mix", dry_mix, 0.0, 1.0)
 }
 
+/// Optional changes to [`ResynthesisConfig`].
+///
+/// Each `None` field keeps its active value on the processor.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[non_exhaustive]
+#[cfg_attr(
+    all(feature = "wasm", target_arch = "wasm32"),
+    derive(serde::Serialize, serde::Deserialize, tsify::Tsify),
+    serde(default, rename_all = "camelCase"),
+    tsify(large_number_types_as_bigints)
+)]
+pub struct ResynthesisConfigPatch {
+    /// Optional changes to [`PitchConfig`].
+    #[cfg_attr(
+        all(feature = "wasm", target_arch = "wasm32"),
+        serde(skip_serializing_if = "Option::is_none"),
+        tsify(optional, type = "PitchConfigPatch | undefined")
+    )]
+    pub pitch: Option<PitchConfigPatch>,
+    /// Optional changes to [`CorrectionConfig`].
+    #[cfg_attr(
+        all(feature = "wasm", target_arch = "wasm32"),
+        serde(skip_serializing_if = "Option::is_none"),
+        tsify(optional, type = "CorrectionConfigPatch | undefined")
+    )]
+    pub correction: Option<CorrectionConfigPatch>,
+    /// The pitch multiplier, 0.25..=4.
+    #[cfg_attr(
+        all(feature = "wasm", target_arch = "wasm32"),
+        serde(skip_serializing_if = "Option::is_none"),
+        tsify(optional, type = "number | undefined")
+    )]
+    pub pitch_ratio: Option<f32>,
+    /// Optional changes to [`FormantConfig`].
+    #[cfg_attr(
+        all(feature = "wasm", target_arch = "wasm32"),
+        serde(skip_serializing_if = "Option::is_none"),
+        tsify(optional, type = "FormantConfigPatch | undefined")
+    )]
+    pub formant: Option<FormantConfigPatch>,
+    /// The voice arrangement (`MultiVoiceMode`).
+    #[cfg_attr(
+        all(feature = "wasm", target_arch = "wasm32"),
+        serde(skip_serializing_if = "Option::is_none"),
+        tsify(optional, type = "MultiVoiceMode | undefined")
+    )]
+    pub mode: Option<MultiVoiceMode>,
+    /// The total number of choir voices, with the lead voice, 1..=16.
+    #[cfg_attr(
+        all(feature = "wasm", target_arch = "wasm32"),
+        serde(skip_serializing_if = "Option::is_none"),
+        tsify(optional, type = "number | undefined")
+    )]
+    pub choir_voices: Option<u8>,
+    /// The drift control for secondary voices, 10..=100, without a unit.
+    #[cfg_attr(
+        all(feature = "wasm", target_arch = "wasm32"),
+        serde(skip_serializing_if = "Option::is_none"),
+        tsify(optional, type = "number | undefined")
+    )]
+    pub choir_detune: Option<f32>,
+    /// The scale of the choir delay table, 20..=200, without a unit.
+    #[cfg_attr(
+        all(feature = "wasm", target_arch = "wasm32"),
+        serde(skip_serializing_if = "Option::is_none"),
+        tsify(optional, type = "number | undefined")
+    )]
+    pub choir_delay: Option<f32>,
+    /// The stereo width of the choir, 0..=100%.
+    #[cfg_attr(
+        all(feature = "wasm", target_arch = "wasm32"),
+        serde(skip_serializing_if = "Option::is_none"),
+        tsify(optional, type = "number | undefined")
+    )]
+    pub choir_spread_percent: Option<f32>,
+    /// Enables a stereo pan for each voice (`true` or `false`).
+    #[cfg_attr(
+        all(feature = "wasm", target_arch = "wasm32"),
+        serde(skip_serializing_if = "Option::is_none"),
+        tsify(optional, type = "boolean | undefined")
+    )]
+    pub stereo_output: Option<bool>,
+    /// Optional changes to [`HarmonyConfig`].
+    #[cfg_attr(
+        all(feature = "wasm", target_arch = "wasm32"),
+        serde(skip_serializing_if = "Option::is_none"),
+        tsify(optional, type = "HarmonyConfigPatch | undefined")
+    )]
+    pub harmony: Option<HarmonyConfigPatch>,
+    /// The linear gain of the four harmony voices, 0..=1.
+    #[cfg_attr(
+        all(feature = "wasm", target_arch = "wasm32"),
+        serde(skip_serializing_if = "Option::is_none"),
+        tsify(optional, type = "number | undefined")
+    )]
+    pub harmony_gain: Option<f32>,
+    /// The modulation depth, 0..=24, without a unit.
+    #[cfg_attr(
+        all(feature = "wasm", target_arch = "wasm32"),
+        serde(skip_serializing_if = "Option::is_none"),
+        tsify(optional, type = "number | undefined")
+    )]
+    pub harmonic_modulation: Option<f32>,
+    /// The dry fraction at the resynthesis stage, 0..=1.
+    #[cfg_attr(
+        all(feature = "wasm", target_arch = "wasm32"),
+        serde(skip_serializing_if = "Option::is_none"),
+        tsify(optional, type = "number | undefined")
+    )]
+    pub dry_mix: Option<f32>,
+    /// The seed for choir drift and aspiration (`0..=u64::MAX`).
+    #[cfg_attr(
+        all(feature = "wasm", target_arch = "wasm32"),
+        serde(skip_serializing_if = "Option::is_none"),
+        tsify(optional, type = "bigint | undefined")
+    )]
+    pub random_seed: Option<u64>,
+    /// The latency of resynthesis (`LatencyMode`).
+    #[cfg_attr(
+        all(feature = "wasm", target_arch = "wasm32"),
+        serde(skip_serializing_if = "Option::is_none"),
+        tsify(optional, type = "LatencyMode | undefined")
+    )]
+    pub latency_mode: Option<LatencyMode>,
+}
+
+impl ResynthesisConfigPatch {
+    /// Checks the supplied scalar fields of resynthesis.
+    fn validate_scalars(self) -> Result<(), Error> {
+        if let Some(pitch_ratio) = self.pitch_ratio {
+            validate_pitch_ratio(pitch_ratio)?;
+        }
+        if let Some(choir_detune) = self.choir_detune {
+            validate_choir_detune(choir_detune)?;
+        }
+        if let Some(choir_delay) = self.choir_delay {
+            validate_choir_delay(choir_delay)?;
+        }
+        if let Some(choir_spread_percent) = self.choir_spread_percent {
+            validate_choir_spread_percent(choir_spread_percent)?;
+        }
+        if let Some(harmony_gain) = self.harmony_gain {
+            validate_harmony_gain(harmony_gain)?;
+        }
+        if let Some(harmonic_modulation) = self.harmonic_modulation {
+            validate_harmonic_modulation(harmonic_modulation)?;
+        }
+        if let Some(dry_mix) = self.dry_mix {
+            validate_dry_mix(dry_mix)?;
+        }
+        if let Some(choir_voices) = self.choir_voices {
+            validate_choir_voices(choir_voices)?;
+        }
+        Ok(())
+    }
+
+    /// Checks all supplied sub-stages and scalar fields.
+    pub(crate) fn validate(self) -> Result<(), Error> {
+        if let Some(pitch) = self.pitch {
+            pitch.validate()?;
+        }
+        if let Some(correction) = self.correction {
+            correction.validate()?;
+        }
+        if let Some(formant) = self.formant {
+            formant.validate()?;
+        }
+        if let Some(harmony) = self.harmony {
+            harmony.validate()?;
+        }
+        self.validate_scalars()
+    }
+
+    /// Validates all supplied fields and writes them into `config`.
+    pub(crate) fn apply_to(self, config: &mut ResynthesisConfig) -> Result<(), Error> {
+        if let Some(pitch) = self.pitch {
+            pitch.apply_to(&mut config.pitch)?;
+        }
+        if let Some(correction) = self.correction {
+            correction.apply_to(&mut config.correction)?;
+        }
+        if let Some(formant) = self.formant {
+            formant.apply_to(&mut config.formant)?;
+        }
+        if let Some(harmony) = self.harmony {
+            harmony.apply_to(&mut config.harmony)?;
+        }
+        self.validate_scalars()?;
+        if let Some(pitch_ratio) = self.pitch_ratio {
+            config.pitch_ratio = pitch_ratio;
+        }
+        if let Some(mode) = self.mode {
+            config.mode = mode;
+        }
+        if let Some(choir_voices) = self.choir_voices {
+            config.choir_voices = choir_voices;
+        }
+        if let Some(choir_detune) = self.choir_detune {
+            config.choir_detune = choir_detune;
+        }
+        if let Some(choir_delay) = self.choir_delay {
+            config.choir_delay = choir_delay;
+        }
+        if let Some(choir_spread_percent) = self.choir_spread_percent {
+            config.choir_spread_percent = choir_spread_percent;
+        }
+        if let Some(stereo_output) = self.stereo_output {
+            config.stereo_output = stereo_output;
+        }
+        if let Some(harmony_gain) = self.harmony_gain {
+            config.harmony_gain = harmony_gain;
+        }
+        if let Some(harmonic_modulation) = self.harmonic_modulation {
+            config.harmonic_modulation = harmonic_modulation;
+        }
+        if let Some(dry_mix) = self.dry_mix {
+            config.dry_mix = dry_mix;
+        }
+        if let Some(random_seed) = self.random_seed {
+            config.random_seed = random_seed;
+        }
+        if let Some(latency_mode) = self.latency_mode {
+            config.latency_mode = latency_mode;
+        }
+        Ok(())
+    }
+}
+
 /// The fixed choir delay offsets in frames, before the scale by
 /// `choir_delay / 200`.
 ///
@@ -425,11 +910,22 @@ const OVERLAP_FRAMES: usize = 1543;
 const FORMANT_OFFSET_FRAMES: i32 = (OVERLAP_FRAMES - ANALYSIS_FRAMES) as i32;
 /// The number of frames that a new reader stays behind the write position.
 const READER_LAG_FRAMES: i32 = 50;
-/// The nominal latency of resynthesis. Each reader moves with the pitch and
-/// the delay.
+/// The nominal latency of resynthesis in [`LatencyMode::Standard`].
 ///
 /// The dry path also uses `LATENCY_FRAMES`.
 pub(crate) const LATENCY_FRAMES: usize = OVERLAP_FRAMES + READER_LAG_FRAMES as usize;
+/// The nominal latency of resynthesis in [`LatencyMode::LowLatency`].
+///
+/// The dry path also uses `LOW_LATENCY_FRAMES`.
+pub(crate) const LOW_LATENCY_FRAMES: usize = READER_LAG_FRAMES as usize;
+
+/// Returns the nominal resynthesis latency in frames for `mode`.
+pub(crate) const fn latency_frames(mode: LatencyMode) -> usize {
+    match mode {
+        LatencyMode::Standard => LATENCY_FRAMES,
+        LatencyMode::LowLatency => LOW_LATENCY_FRAMES,
+    }
+}
 /// The counter value at which a control step runs. Usually, a step runs
 /// every 101 eligible frames.
 ///
@@ -441,6 +937,62 @@ const CONTROL_DUE: i32 = 100;
 const DRIFT_LIMIT: Q14 = Q14::from_bits(3276);
 /// The step for each frame of the crossfade after a reader jump.
 const FADE_STEP: Q14 = Q14::from_bits(0x333);
+/// The number of frames in a full Q14 stage ramp (`16384 / 64`).
+const FORMANT_RAMP_FRAMES: usize = 256;
+/// The step for each frame of a 256-frame stage ramp (`16384 / 256`).
+const STAGE_RAMP_STEP: Q14 = Q14::from_bits(64);
+/// The number of `u64` words that store one bit for each `overlap` slot.
+const OVERLAP_WORDS: usize = OVERLAP_FRAMES.div_ceil(64);
+/// The number of input frames that warm the anti-alias filters during a
+/// formant transition.
+const POST_WARMUP_FRAMES: i32 = 128;
+/// The `filtered_valid` count when all ring entries and anti-alias filter
+/// states are settled.
+const FILTERED_SETTLED: u16 = HISTORY as u16 + POST_WARMUP_FRAMES as u16;
+
+/// Returns a bitset where all `OVERLAP_FRAMES` slots are `true`.
+#[inline]
+fn full_overlap_lpc() -> [u64; OVERLAP_WORDS] {
+    let mut bits = [!0_u64; OVERLAP_WORDS];
+    let tail = OVERLAP_FRAMES & 63;
+    if tail != 0 {
+        bits[OVERLAP_WORDS - 1] = (1_u64 << tail) - 1;
+    }
+    bits
+}
+
+/// Returns the stereo pair for one voice sample and its Q14 pan weights.
+#[inline]
+fn apply_pan(value: Q14, pan: [Q14; 2], stereo_fade: Q14) -> [Q14; 2] {
+    if stereo_fade == Q14::ZERO {
+        [value, value]
+    } else if stereo_fade == Q14::ONE {
+        [value.mul(pan[0]), value.mul(pan[1])]
+    } else {
+        let mono = Q14::ONE - stereo_fade;
+        [
+            value.mul(mono + pan[0].mul(stereo_fade)),
+            value.mul(mono + pan[1].mul(stereo_fade)),
+        ]
+    }
+}
+
+/// Returns the stereo pair for one harmony voice, its Q14 mono gain and pan.
+#[inline]
+fn apply_harmony_pan(value: Q14, mono_gain: Q14, pan: [Q14; 2], stereo_fade: Q14) -> [Q14; 2] {
+    if stereo_fade == Q14::ZERO {
+        let scaled = value.mul(mono_gain);
+        [scaled, scaled]
+    } else if stereo_fade == Q14::ONE {
+        [value.mul(pan[0]), value.mul(pan[1])]
+    } else {
+        let mono: Q14 = mono_gain.mul(Q14::ONE - stereo_fade);
+        [
+            value.mul(mono + pan[0].mul(stereo_fade)),
+            value.mul(mono + pan[1].mul(stereo_fade)),
+        ]
+    }
+}
 
 /// Returns the reader position at the start of the history frame `frame`.
 #[inline]
@@ -483,13 +1035,17 @@ pub(crate) struct Resynthesis {
     /// The delayed source audio after the two prepared shift filters. If
     /// formants are enabled, the source is inverse-filtered.
     filtered: Box<[Q14; HISTORY]>,
+    /// The delayed raw audio after `raw_post`, for formant transitions.
+    raw_filtered: Box<[Q14; HISTORY]>,
     /// The history of the rendered choir lead. All secondary choir voices
     /// read this history.
     lead: Box<[Q14; HISTORY]>,
-    /// The Q6 tracked periods, aligned to the audio. The lead voice can
-    /// replace a delayed entry with its resampled output period. This aligns
-    /// the secondary voices.
+    /// The Q6 tracked input periods, aligned to the audio. Formant analysis
+    /// and pitch feedback read these unmodified values.
     periods: Box<[Q6; HISTORY]>,
+    /// The Q6 periods of the rendered choir lead. The lead voice stores its
+    /// resampled output period here to align the secondary voices.
+    lead_periods: Box<[Q6; HISTORY]>,
     /// The last usable Q6 tracker periods. Each period stays for 20 ms across
     /// short unvoiced gaps, then becomes zero.
     previous_periods: Box<[Q6; HISTORY]>,
@@ -510,7 +1066,7 @@ pub(crate) struct Resynthesis {
     /// The Q14 random choir drift offsets of the secondary voices.
     drift: [Q14; 16],
     /// The Q14 multipliers, each equal to 1.0 plus the drift. An audio reset
-    /// sets them to 1.0, but it keeps the drift state.
+    /// clears the drift and sets these multipliers to 1.0.
     drift_ratio: [Q14; 16],
     /// The Q14 left and right gains of the choir voices. The code reads them
     /// only if the stereo pan is enabled.
@@ -535,9 +1091,22 @@ pub(crate) struct Resynthesis {
     /// Two cascaded anti-alias filter sections. If the shift is not upward,
     /// they have coefficients of 1.0 and zero.
     post: [Biquad; 2],
+    /// Two anti-alias filter sections that track the delayed raw audio.
+    raw_post: [Biquad; 2],
     /// The current smoothed Q14 correction ratio. It does not include the
     /// global shift or the voice ratios.
     correction: Q14,
+    /// The smoothed Q24 ratio of the secular pitch contour when vibrato
+    /// preservation is active.
+    secular_correction: i64,
+    /// The smoothed Q24 modulation ratio when vibrato preservation is active.
+    vibrato_ratio: i64,
+    /// If `true`, `vibrato_preserve` is nonzero and the contour filter runs.
+    vibrato_enabled: bool,
+    /// The Q24 vibrato preservation weight.
+    vibrato_preserve: i64,
+    /// The Q24 contour filter that separates secular periods from vibrato.
+    period_filter: PeriodFilter,
     /// The Q14 half-life coefficient for correction updates. These updates
     /// usually occur every five frames.
     correction_decay: Q14,
@@ -575,17 +1144,40 @@ pub(crate) struct Resynthesis {
     /// The plain integer modulation depth. It is the public control times
     /// two, truncated.
     modulation: i32,
-    /// The Q14 phase in the cosine cycle. An audio reset keeps it.
+    /// The Q14 phase in the cosine cycle. An audio reset clears it.
     modulation_phase: Q14,
     /// The Q8 weight of the delayed raw audio. The wet weight is 1.0 minus
     /// this weight.
     dry_mix: Q8,
-    /// The previous position of the lead reader. The crossfade after a jump
-    /// follows this position.
-    old_position: Q14,
-    /// The Q14 weight of the new lead reader. After a jump, it increases
-    /// toward 1.0.
-    fade: Q14,
+    /// The previous positions of the voice readers, for crossfades after
+    /// period wraps or delay changes.
+    old_positions: [Q14; 16],
+    /// The Q14 weights of the new voice readers. After a jump, each weight
+    /// increases toward 1.0.
+    fades: [Q14; 16],
+    /// The number of recent contiguous frames in `lead` that `render_lead`
+    /// wrote.
+    lead_valid: usize,
+    /// The state of `formant.enabled` from the previous frame.
+    was_formant_enabled: bool,
+    /// A bitset of `overlap` slots that hold formant-analyzed samples.
+    overlap_lpc: [u64; OVERLAP_WORDS],
+    /// The count of raw slots in the next `FORMANT_RAMP_FRAMES` of `overlap`.
+    lookahead_raw: u16,
+    /// `true` if the frames that enter `filtered` come from formant analysis.
+    filtered_lpc: bool,
+    /// The number of recent contiguous frames in `filtered` of `filtered_lpc`.
+    filtered_valid: u16,
+    /// The number of recent contiguous frames in `raw_filtered`.
+    raw_filtered_valid: u16,
+    /// `true` while `raw_filtered` advances each frame.
+    raw_filtered_active: bool,
+    /// `true` if `raw_filtered` holds data since construction or reset.
+    raw_filtered_dirty: bool,
+    /// The Q14 crossfade weight of LPC synthesis, in 0..=1.
+    formant_fade: Q14,
+    /// The Q14 ramp weight of the stereo pan, in 0..=1.
+    stereo_fade: Q14,
     /// The Q6 period that the code selected last for a voice. The modulation
     /// uses it.
     current_output_period: Q6,
@@ -624,8 +1216,10 @@ impl Resynthesis {
             harmony: HarmonyState::new(rate, config.harmony),
             scale: CorrectionTable::new(rate, config.correction.notes),
             filtered: prepare_history(Q14::ZERO),
+            raw_filtered: prepare_history(Q14::ZERO),
             lead: prepare_history(Q14::ZERO),
             periods: prepare_history(Q6::ZERO),
+            lead_periods: prepare_history(Q6::ZERO),
             previous_periods: prepare_history(Q6::ZERO),
             ratios: prepare_history(Q14::ONE),
             overlap: [Q14::ZERO; OVERLAP_FRAMES],
@@ -642,7 +1236,13 @@ impl Resynthesis {
             voice_ratios: [Q14::ONE; HARMONY_VOICES + 1],
             formant_position: 0,
             post: [Biquad::new(), Biquad::new()],
+            raw_post: [Biquad::new(), Biquad::new()],
             correction: Q14::ONE,
+            secular_correction: 1 << 24,
+            vibrato_ratio: 1 << 24,
+            vibrato_enabled: false,
+            vibrato_preserve: 0,
+            period_filter: PeriodFilter::new(rate),
             correction_decay: Q14::ZERO,
             sustained_decay: Q14::ZERO,
             retune_half_life: 0,
@@ -661,18 +1261,57 @@ impl Resynthesis {
             modulation: 0,
             modulation_phase: Q14::ZERO,
             dry_mix: Q8::ZERO,
-            old_position: Q14::ZERO,
-            fade: Q14::ONE,
+            old_positions: [Q14::ZERO; 16],
+            fades: [Q14::ONE; 16],
+            lead_valid: HISTORY,
+            was_formant_enabled: config.formant.enabled,
+            overlap_lpc: if config.formant.enabled {
+                full_overlap_lpc()
+            } else {
+                [0; OVERLAP_WORDS]
+            },
+            lookahead_raw: if config.formant.enabled {
+                0
+            } else {
+                FORMANT_RAMP_FRAMES as u16
+            },
+            filtered_lpc: config.formant.enabled,
+            filtered_valid: FILTERED_SETTLED,
+            raw_filtered_valid: if config.formant.enabled {
+                HISTORY as u16
+            } else {
+                0
+            },
+            raw_filtered_active: config.formant.enabled,
+            raw_filtered_dirty: false,
+            formant_fade: if config.formant.enabled {
+                Q14::ONE
+            } else {
+                Q14::ZERO
+            },
+            stereo_fade: if config.stereo_output {
+                Q14::ONE
+            } else {
+                Q14::ZERO
+            },
             current_output_period: Q6::ZERO,
             control_counter: CONTROL_DUE,
             drift_decay: Q14::ZERO,
             drift_amount: Q14::ZERO,
             previous_output: [Q14::ZERO; 2],
         };
+        result
+            .scale
+            .set_pitch_bend_semitones(config.correction.pitch_bend_semitones);
         result.configure_all();
         result.configure_shift_filters();
         result.create_delays();
-        result.old_position = result.positions[0];
+        result.old_positions = result.positions;
+        result.lead_valid = if config.mode == MultiVoiceMode::Choir {
+            HISTORY
+        } else {
+            0
+        };
         result
     }
 
@@ -730,6 +1369,28 @@ impl Resynthesis {
         };
     }
 
+    /// Quantizes the vibrato preservation weight and updates the contour filter
+    /// state unconditionally.
+    fn configure_vibrato_preserve(&mut self) {
+        let was_vibrato_enabled = self.vibrato_enabled;
+        if self.config.correction.vibrato_preserve == 0.0 {
+            self.vibrato_enabled = false;
+            self.vibrato_preserve = 0;
+            if was_vibrato_enabled {
+                self.period_filter.reset();
+                self.vibrato_ratio = 1 << 24;
+            }
+        } else {
+            self.vibrato_enabled = true;
+            self.vibrato_preserve =
+                vibrato::quantize_preserve(self.config.correction.vibrato_preserve);
+            if !was_vibrato_enabled {
+                self.secular_correction = i64::from(self.correction.to_bits()) << 10;
+                self.vibrato_ratio = 1 << 24;
+            }
+        }
+    }
+
     /// Calculates the choir drift decay and drift amount unconditionally.
     fn configure_choir_drift(&mut self) {
         let base = (self.rate.hz() / 100.0) as f64 * 0.2;
@@ -785,6 +1446,7 @@ impl Resynthesis {
         self.configure_dry_mix();
         self.configure_correction_decay();
         self.configure_flex_tune();
+        self.configure_vibrato_preserve();
         self.configure_choir_drift();
         self.configure_choir_pan();
         self.configure_harmony_gain();
@@ -797,12 +1459,21 @@ impl Resynthesis {
     /// truncates the numerator of the cutoff before it divides by the pitch
     /// ratio.
     fn configure_shift_filters(&mut self) {
-        for filter in &mut self.post {
-            if self.config.pitch_ratio > 1.0 {
-                let numerator = (self.rate.hz() as f64 * 0.49) as i32;
-                let cutoff = numerator as f32 / self.config.pitch_ratio;
-                filter.set_design(Design::low_pass(self.rate.hz(), cutoff, 0.707));
-            } else {
+        if self.config.pitch_ratio > 1.0 {
+            let numerator = (self.rate.hz() as f64 * 0.49) as i32;
+            let cutoff = numerator as f32 / self.config.pitch_ratio;
+            let design = Design::low_pass(self.rate.hz(), cutoff, 0.707);
+            for filter in &mut self.post {
+                filter.set_design(design);
+            }
+            for filter in &mut self.raw_post {
+                filter.set_design(design);
+            }
+        } else {
+            for filter in &mut self.post {
+                filter.bypass();
+            }
+            for filter in &mut self.raw_post {
                 filter.bypass();
             }
         }
@@ -826,15 +1497,39 @@ impl Resynthesis {
         }
     }
 
+    /// Saves the active reader positions, updates the delay offsets and starts
+    /// voice crossfades.
+    fn crossfade_delays(&mut self, active: usize) {
+        for voice in 0..active {
+            self.old_positions[voice] = self.positions[voice];
+            self.fades[voice] = Q14::ZERO;
+        }
+        self.create_delays();
+        for voice in active..16 {
+            self.old_positions[voice] = self.positions[voice];
+            self.fades[voice] = Q14::ONE;
+        }
+    }
+
     /// Applies a configuration that passed the full validation before.
     pub(crate) fn apply_config(&mut self, config: ResynthesisConfig) {
         let old = self.config;
+        let old_active = if old.mode == MultiVoiceMode::Choir {
+            old.choir_voices as usize
+        } else {
+            HARMONY_VOICES + 1
+        };
         self.config = config;
         if old.pitch.vocal_range != config.pitch.vocal_range
             || old.pitch.min_frequency_hz != config.pitch.min_frequency_hz
             || old.pitch.max_frequency_hz != config.pitch.max_frequency_hz
         {
             if self.pitch.set_config(config.pitch) {
+                if self.vibrato_enabled {
+                    self.period_filter.reset();
+                    self.secular_correction = 1 << 24;
+                    self.vibrato_ratio = 1 << 24;
+                }
                 self.correction = Q14::ONE;
                 self.scale_initialized = false;
                 self.dwell = Q14::ZERO;
@@ -851,7 +1546,14 @@ impl Resynthesis {
         if old.correction.notes != config.correction.notes
             || old.correction.enabled != config.correction.enabled
         {
-            self.scale.set_notes(config.correction.notes);
+            self.scale.clear_override(config.correction.notes);
+            self.scale_initialized = false;
+            self.dwell = Q14::ZERO;
+        } else if old.correction.midi_mode != config.correction.midi_mode
+            && self
+                .scale
+                .apply_mode(config.correction.midi_mode, config.correction.notes)
+        {
             self.scale_initialized = false;
             self.dwell = Q14::ZERO;
         } else if config.correction.humanize == 0.0 {
@@ -865,6 +1567,13 @@ impl Resynthesis {
         if old.correction.flex_tune != config.correction.flex_tune {
             self.configure_flex_tune();
         }
+        if old.correction.vibrato_preserve != config.correction.vibrato_preserve {
+            self.configure_vibrato_preserve();
+        }
+        if old.correction.pitch_bend_semitones != config.correction.pitch_bend_semitones {
+            self.scale
+                .set_pitch_bend_semitones(config.correction.pitch_bend_semitones);
+        }
         if old.pitch_ratio != config.pitch_ratio {
             self.configure_pitch_ratio();
             self.configure_shift_filters();
@@ -872,12 +1581,21 @@ impl Resynthesis {
             self.dwell = Q14::ZERO;
         }
         if old.mode != config.mode || old.choir_delay != config.choir_delay {
-            self.create_delays();
-        }
-        if old.choir_voices < config.choir_voices {
+            self.crossfade_delays(old_active);
+        } else if old.choir_voices < config.choir_voices {
             for voice in old.choir_voices as usize..config.choir_voices as usize {
-                self.positions[voice] = self.positions[0];
+                let position =
+                    position_of(self.write as i32 - READER_LAG_FRAMES - self.delays[voice]);
+                self.positions[voice] = position;
+                self.old_positions[voice] = position;
+                self.fades[voice] = Q14::ONE;
             }
+        }
+        if (old.mode == MultiVoiceMode::Choir && config.mode == MultiVoiceMode::Harmony)
+            || (!old.stereo_output && config.stereo_output && self.stereo_fade == Q14::ZERO)
+        {
+            self.formant.copy_channel_zero();
+            self.previous_output[1] = self.previous_output[0];
         }
         if old.choir_voices != config.choir_voices
             || old.choir_spread_percent != config.choir_spread_percent
@@ -896,9 +1614,9 @@ impl Resynthesis {
         if old.dry_mix != config.dry_mix {
             self.configure_dry_mix();
         }
-        if old.stereo_output != config.stereo_output {
-            // A stereo change resets the audio state. The correction keyboard
-            // keeps its held keys.
+        if old.latency_mode != config.latency_mode {
+            // A latency-mode change resets the audio state. The correction
+            // keyboard keeps its held keys.
             self.reset_audio();
         }
     }
@@ -997,7 +1715,11 @@ impl Resynthesis {
         if old != choir_voices {
             if old < choir_voices {
                 for voice in old as usize..choir_voices as usize {
-                    self.positions[voice] = self.positions[0];
+                    let position =
+                        position_of(self.write as i32 - READER_LAG_FRAMES - self.delays[voice]);
+                    self.positions[voice] = position;
+                    self.old_positions[voice] = position;
+                    self.fades[voice] = Q14::ONE;
                 }
             }
             self.configure_choir_pan();
@@ -1015,12 +1737,17 @@ impl Resynthesis {
     }
 
     /// Stores the choir delay scale. If the value changed, updates the delay
-    /// offsets.
+    /// offsets and starts voice crossfades.
     pub(crate) fn set_choir_delay(&mut self, choir_delay: f32) {
         let changed = self.config.choir_delay != choir_delay;
         self.config.choir_delay = choir_delay;
         if changed {
-            self.create_delays();
+            let active = if self.config.mode == MultiVoiceMode::Choir {
+                self.config.choir_voices as usize
+            } else {
+                HARMONY_VOICES + 1
+            };
+            self.crossfade_delays(active);
         }
     }
 
@@ -1088,44 +1815,42 @@ impl Resynthesis {
         }
     }
 
-    /// Releases the correction keys 0..=127, loads the configured correction
-    /// notes again and resets the audio state.
-    ///
-    /// The items that `reset_audio` keeps do not change, except the correction
-    /// keyboard and the active note table.
+    /// Releases the correction keys 0..=127, clears any latched chord, loads
+    /// the configured correction notes again and resets the audio state.
     pub(crate) fn reset(&mut self) {
         self.scale.reset(self.config.correction.notes);
         self.reset_audio();
     }
 
-    /// Clears the audio and period histories, the tracker, the formant
-    /// synthesis and the filter history. Then initializes the readers and
-    /// the correction again.
+    /// Clears the audio and period histories, the tracker, the formant stage,
+    /// the harmony voices, the drift, the modulation phase and the filter
+    /// history. Then initializes the readers, the control counter and the
+    /// correction state again.
     ///
-    /// These items do not change:
-    /// - The correction keyboard.
-    /// - The active note table.
-    /// - The random state that the caller holds.
-    /// - The choir drift.
-    /// - The modulation phase.
-    /// - The control counter.
+    /// The correction keyboard, the active note table and the random state
+    /// that the caller holds do not change here.
     fn reset_audio(&mut self) {
         let written = usize::from(self.written);
         self.written = 0;
         self.pitch.reset();
         clear_dirty_ring(self.raw.as_mut_slice(), written, Q14::ZERO);
         clear_dirty_ring(self.filtered.as_mut_slice(), written, Q14::ZERO);
+        if self.raw_filtered_dirty {
+            clear_dirty_ring(self.raw_filtered.as_mut_slice(), written, Q14::ZERO);
+            self.raw_filtered_dirty = false;
+        }
         clear_dirty_ring(self.lead.as_mut_slice(), written, Q14::ZERO);
+        clear_dirty_ring(self.periods.as_mut_slice(), written, Q6::ZERO);
         if written > 0 {
             let lead_start = HISTORY - OVERLAP_FRAMES + 1;
             if written < OVERLAP_FRAMES {
-                self.periods[1..=written].fill(Q6::ZERO);
-                self.periods[lead_start..lead_start + written].fill(Q6::ZERO);
+                self.lead_periods[1..=written].fill(Q6::ZERO);
+                self.lead_periods[lead_start..lead_start + written].fill(Q6::ZERO);
             } else if written < HISTORY - OVERLAP_FRAMES {
-                self.periods[..=written].fill(Q6::ZERO);
-                self.periods[lead_start..].fill(Q6::ZERO);
+                self.lead_periods[..=written].fill(Q6::ZERO);
+                self.lead_periods[lead_start..].fill(Q6::ZERO);
             } else {
-                self.periods.fill(Q6::ZERO);
+                self.lead_periods.fill(Q6::ZERO);
             }
         }
         clear_dirty_ring(self.previous_periods.as_mut_slice(), written, Q6::ZERO);
@@ -1133,25 +1858,69 @@ impl Resynthesis {
         self.write = 0;
         self.formant.reset();
         self.harmony.reset();
-        self.harmony.clear_envelopes();
         clear_dirty_ring(self.overlap.as_mut_slice(), written, Q14::ZERO);
         self.overlap_index = 0;
         self.previous_output = [Q14::ZERO; 2];
         for filter in &mut self.post {
             filter.reset();
         }
+        for filter in &mut self.raw_post {
+            filter.reset();
+        }
         self.create_delays();
+        self.drift.fill(Q14::ZERO);
         self.drift_ratio.fill(Q14::ONE);
-        self.old_position = self.positions[0];
-        self.fade = Q14::ONE;
+        self.old_positions = self.positions;
+        self.fades.fill(Q14::ONE);
+        self.lead_valid = if self.config.mode == MultiVoiceMode::Choir {
+            HISTORY
+        } else {
+            0
+        };
+        self.was_formant_enabled = self.config.formant.enabled;
+        self.overlap_lpc = if self.config.formant.enabled {
+            full_overlap_lpc()
+        } else {
+            [0; OVERLAP_WORDS]
+        };
+        self.lookahead_raw = if self.config.formant.enabled {
+            0
+        } else {
+            FORMANT_RAMP_FRAMES as u16
+        };
+        self.filtered_lpc = self.config.formant.enabled;
+        self.filtered_valid = FILTERED_SETTLED;
+        self.raw_filtered_valid = if self.config.formant.enabled {
+            HISTORY as u16
+        } else {
+            0
+        };
+        self.raw_filtered_active = self.config.formant.enabled;
+        self.formant_fade = if self.config.formant.enabled {
+            Q14::ONE
+        } else {
+            Q14::ZERO
+        };
+        self.stereo_fade = if self.config.stereo_output {
+            Q14::ONE
+        } else {
+            Q14::ZERO
+        };
         self.harmony_ratios.fill(Q14::ONE);
         self.harmony_gains.fill(Q12::ZERO);
         self.voice_ratios.fill(Q14::ONE);
         self.formant_position = 0;
         self.current_output_period = Q6::ZERO;
+        self.control_counter = CONTROL_DUE;
+        self.modulation_phase = Q14::ZERO;
+        self.period_filter.reset();
         self.correction = Q14::ONE;
+        self.secular_correction = 1 << 24;
+        self.vibrato_ratio = 1 << 24;
         self.dwell = Q14::ZERO;
         self.scale_initialized = false;
+        self.scale_index = 0;
+        self.octave = 0;
         self.previous_scale_index = 0;
         self.previous_octave = 0;
     }
@@ -1166,10 +1935,14 @@ impl Resynthesis {
     /// Applies a correction MIDI event that the API or the block code checked
     /// before.
     pub(crate) fn apply_correction_midi(&mut self, event: MidiEvent) {
-        self.scale
-            .apply_validated_midi(event, self.config.correction.notes);
-        self.scale_initialized = false;
-        self.dwell = Q14::ZERO;
+        if self.scale.apply_validated_midi(
+            event,
+            self.config.correction.midi_mode,
+            self.config.correction.notes,
+        ) {
+            self.scale_initialized = false;
+            self.dwell = Q14::ZERO;
+        }
     }
 
     /// Returns the finite number of frames for a drain of resynthesis.
@@ -1221,13 +1994,13 @@ impl Resynthesis {
         (self.correction.to_bits() as f64 / 16384.0) as f32
     }
     /// Returns the selected correction pitch class in the octave that is
-    /// nearest to the reported input.
+    /// nearest to `estimate`.
     ///
     /// If correction is disabled, the active table is empty or no target is
-    /// selected, returns the fractional MIDI note of the input. If the input
-    /// is not reported as voiced, returns `None`.
-    pub(crate) fn target_note(&self) -> Option<f32> {
-        let midi = self.estimate().midi_note()?;
+    /// selected, returns the fractional MIDI note of `estimate`. If `estimate`
+    /// is not voiced, returns `None`.
+    pub(crate) fn target_note(&self, estimate: PitchEstimate) -> Option<f32> {
+        let midi = estimate.midi_note()?;
         if self.config.correction.enabled && self.scale_initialized && self.scale.count != 0 {
             let class = self.scale.notes[self.scale_index] as f32;
             Some(class + ((midi - class) / 12.0).round() * 12.0)
@@ -1259,10 +2032,13 @@ impl Resynthesis {
         gains[0] = 1.0;
         if self.config.mode == MultiVoiceMode::Choir {
             let count = self.config.choir_voices as usize;
-            let delayed = ring(self.write as i32 - OVERLAP_FRAMES as i32);
+            let delayed = match self.config.latency_mode {
+                LatencyMode::Standard => ring(self.write as i32 - OVERLAP_FRAMES as i32),
+                LatencyMode::LowLatency => self.write,
+            };
             for voice in 1..count {
                 let delay = ring(delayed as i32 - self.delays[voice]);
-                let (period, _) = self.period_for(delay, self.write);
+                let period = self.lead_period_for(delay, self.write);
                 ratios[voice] = if period == Q6::ZERO {
                     1.0
                 } else {
@@ -1316,12 +2092,6 @@ impl Resynthesis {
         self.formant
             .envelope(self.formant_position, max_frequency_hz, input, output)
     }
-    /// Clears the dwell progress and the previous target bin.
-    fn reset_dwell(&mut self) {
-        self.dwell = Q14::ZERO;
-        self.previous_scale_index = 0;
-        self.previous_octave = 0;
-    }
 
     /// Maps the current dwell progress to a Q14 half-life decay coefficient.
     ///
@@ -1343,8 +2113,8 @@ impl Resynthesis {
         Q14::from_bits(raw).clamp(self.correction_decay, self.sustained_decay)
     }
 
-    /// Selects a target in the period domain and returns the Q14 target ratio
-    /// and Q14 decay coefficient.
+    /// Selects a target in the period domain and returns the Q14 target ratio,
+    /// Q14 decay coefficient and Q14 correction pull.
     ///
     /// The Q6 input period must be a usable result from the pitch tracker. The
     /// search moves through the midpoints, also across octave limits, and
@@ -1354,11 +2124,12 @@ impl Resynthesis {
     ///
     /// If the shifted period is not positive, the function clears
     /// `scale_initialized` and dwell, and returns `None`. If correction is
-    /// disabled or the active table is empty, the function returns unity ratio
-    /// and `correction_decay`.
-    fn select_target_ratio(&mut self, period: Q6) -> Option<(Q14, Q14)> {
+    /// disabled or the active table is empty, the function returns unity ratio,
+    /// `correction_decay` and zero pull.
+    fn select_target_ratio(&mut self, period: Q6) -> Option<(Q14, Q14, Q14)> {
         let mut target_ratio = Q14::ONE;
         let mut decay = self.correction_decay;
+        let mut pull = Q14::ZERO;
         if self.config.correction.enabled && self.scale.count != 0 {
             let was_initialized = self.scale_initialized;
             let count = self.scale.count;
@@ -1371,7 +2142,7 @@ impl Resynthesis {
                 self.octave = 0;
                 target = self.shift.mul(period);
                 if target <= Q6::ZERO {
-                    self.reset_dwell();
+                    self.dwell = Q14::ZERO;
                     return None;
                 }
                 while table_period(1) > target {
@@ -1382,7 +2153,7 @@ impl Resynthesis {
                     }
                 }
                 if target <= Q6::ZERO {
-                    self.reset_dwell();
+                    self.dwell = Q14::ZERO;
                     return None;
                 }
                 self.scale_initialized = true;
@@ -1394,7 +2165,7 @@ impl Resynthesis {
             });
             if target <= Q6::ZERO {
                 self.scale_initialized = false;
-                self.reset_dwell();
+                self.dwell = Q14::ZERO;
                 return None;
             }
             while table_period(self.scale_index + 1) < target {
@@ -1427,6 +2198,7 @@ impl Resynthesis {
             }
             let denominator = Q6::from_bits(self.scale.periods[self.scale_index]);
             if denominator != Q6::ZERO {
+                pull = Q14::ONE;
                 target_ratio = target.div(denominator);
                 if self.flex_tune != Q14::ZERO {
                     let (distance, span) = if target >= denominator {
@@ -1442,28 +2214,55 @@ impl Resynthesis {
                         if distance > inner {
                             let outer = span - inner;
                             let taper = Q14::ONE - (distance - inner).div::<6, 14>(outer);
-                            let pull = taper.mul::<14, 14>(taper);
+                            pull = taper.mul::<14, 14>(taper);
                             target_ratio = Q14::ONE + pull.mul(target_ratio - Q14::ONE);
                         }
                     }
                 }
             }
+            if self.scale.bend_ratio != Q14::ONE {
+                target_ratio = target_ratio.mul(self.scale.bend_ratio);
+            }
         } else {
             self.dwell = Q14::ZERO;
         }
-        Some((target_ratio, decay))
+        Some((target_ratio, decay, pull))
     }
 
     /// Updates the Q14 correction ratio from `period`.
     ///
-    /// If `select_target_ratio` finds a non-positive shifted period, the
-    /// correction ratio becomes 1.0 immediately.
+    /// If `vibrato_preserve` is zero, this method skips the contour filter and
+    /// the modulation product to keep the Q14 quantization unchanged. If
+    /// `vibrato_preserve` is nonzero, the contour filter supplies a secular
+    /// period for target selection and a modulation ratio that `flex_tune` pull
+    /// tapers. If `select_target_ratio` finds a non-positive shifted period,
+    /// the correction ratio becomes 1.0 immediately.
     fn update_correction(&mut self, period: Q6) {
-        let Some((target_ratio, decay)) = self.select_target_ratio(period) else {
+        if !self.vibrato_enabled {
+            let Some((target_ratio, decay, _)) = self.select_target_ratio(period) else {
+                self.correction = Q14::ONE;
+                return;
+            };
+            self.correction = decay.mul(self.correction - target_ratio) + target_ratio;
+            return;
+        }
+        let (secular_period, mod_ratio) = self.period_filter.split(period, self.vibrato_preserve);
+        let Some((target_ratio, decay, pull)) = self.select_target_ratio(secular_period) else {
+            self.secular_correction = 1 << 24;
+            self.vibrato_ratio = 1 << 24;
             self.correction = Q14::ONE;
             return;
         };
-        self.correction = decay.mul(self.correction - target_ratio) + target_ratio;
+        let target_mod = Q14::ONE + pull.mul(mod_ratio - Q14::ONE);
+        let decay = i64::from(decay.to_bits());
+        let target_q24 = i64::from(target_ratio.to_bits()) << 10;
+        self.secular_correction =
+            target_q24 + ((self.secular_correction - target_q24) * decay) / 16_384;
+        let mod_q24 = i64::from(target_mod.to_bits()) << 10;
+        self.vibrato_ratio = mod_q24 + ((self.vibrato_ratio - mod_q24) * decay) / 16_384;
+        let secular_q14 = Q14::from_bits(((self.secular_correction + 512) >> 10) as i32);
+        let mod_q14 = Q14::from_bits(((self.vibrato_ratio + 512) >> 10) as i32);
+        self.correction = secular_q14.mul(mod_q14);
     }
 
     /// Selects the period and the correction.
@@ -1478,6 +2277,30 @@ impl Resynthesis {
             (self.periods[current], self.ratios[current])
         } else {
             (self.previous_periods[delayed], self.ratios[delayed])
+        }
+    }
+
+    /// Selects the period for a secondary choir voice from the lead history.
+    ///
+    /// If the delayed lead frame is voiced, the function uses its resampled
+    /// period. If not, it uses the current lead period, or the last usable
+    /// delayed input period. The indices must be less than HISTORY.
+    fn lead_period_for(&self, delayed: usize, current: usize) -> Q6 {
+        if self.lead_periods[delayed] != Q6::ZERO {
+            self.lead_periods[delayed]
+        } else if self.lead_periods[current] != Q6::ZERO {
+            self.lead_periods[current]
+        } else {
+            self.previous_periods[delayed]
+        }
+    }
+
+    /// Returns the frame offset from a reader position to its formant stamp.
+    #[inline]
+    fn formant_offset_frames(&self) -> i32 {
+        match self.config.latency_mode {
+            LatencyMode::Standard => FORMANT_OFFSET_FRAMES,
+            LatencyMode::LowLatency => 0,
         }
     }
 
@@ -1502,29 +2325,23 @@ impl Resynthesis {
     /// Advances one Q14 reader by its ratio and keeps it in `bounds`.
     ///
     /// `bounds` holds the upper limit, the lower limit and the Q14 period
-    /// jump. `voice` must identify an allocated reader slot. If `fade` is
-    /// `true` and the reader jumps, the function saves the old position and
-    /// starts the crossfade again.
+    /// jump. `voice` must identify an allocated reader slot. If the reader
+    /// jumps, the function saves the old position and starts the crossfade of
+    /// that voice.
     #[inline]
-    fn step_reader(
-        &mut self,
-        voice: usize,
-        ratio: Q14,
-        bounds: (Q14, Q14, Q14),
-        fade: bool,
-    ) -> Q14 {
+    fn step_reader(&mut self, voice: usize, ratio: Q14, bounds: (Q14, Q14, Q14)) -> Q14 {
         let (upper, lower, jump) = bounds;
         let mut position = self.positions[voice] + ratio;
         if position >= upper {
-            if fade {
-                self.old_position = position;
-                self.fade = Q14::ZERO;
+            if jump != Q14::ZERO || self.old_positions[voice] == position {
+                self.old_positions[voice] = position;
+                self.fades[voice] = Q14::ZERO;
             }
             position = position - jump;
         } else if position <= lower {
-            if fade {
-                self.old_position = position;
-                self.fade = Q14::ZERO;
+            if jump != Q14::ZERO || self.old_positions[voice] == position {
+                self.old_positions[voice] = position;
+                self.fades[voice] = Q14::ZERO;
             }
             position = position + jump;
         }
@@ -1535,38 +2352,158 @@ impl Resynthesis {
     /// Advances one Q14 reader by its ratio and keeps it near the writer.
     ///
     /// If the reader gets to one of the two limits, it jumps by one Q6 pitch
-    /// period. `offset` is an integer voice delay. `voice` must identify an
-    /// allocated reader slot. If `fade` is `true` and the reader jumps, the
-    /// function saves the old position and starts the crossfade again. Only
-    /// the choir lead sets `fade`.
-    fn move_reader(
-        &mut self,
-        voice: usize,
-        ratio: Q14,
-        period: Q6,
-        offset: i32,
-        fade: bool,
-    ) -> Q14 {
+    /// period, saves the old position and starts the crossfade of that voice.
+    fn move_reader(&mut self, voice: usize, ratio: Q14, period: Q6, offset: i32) -> Q14 {
         let bounds = self.reader_bounds(period, offset);
-        self.step_reader(voice, ratio, bounds, fade)
+        self.step_reader(voice, ratio, bounds)
+    }
+
+    /// Returns `true` if harmony `voice` adds zero to the two stereo channels.
+    #[inline]
+    fn is_harmony_voice_silent(&self, voice: usize, stereo_fade: Q14) -> bool {
+        if self.harmony_gains[voice] == Q12::ZERO {
+            return true;
+        }
+        let pan = self.harmony_pan[voice];
+        let pan_zero = (pan[0].to_bits() | pan[1].to_bits()) == 0;
+        if stereo_fade == Q14::ONE {
+            pan_zero
+        } else if stereo_fade == Q14::ZERO {
+            self.harmony_gain == Q14::ZERO
+        } else {
+            self.harmony_gain == Q14::ZERO && pan_zero
+        }
+    }
+
+    /// Returns `true` if the three interpolation taps around `center` in
+    /// `filtered` match `want_lpc` with settled anti-alias filter state.
+    #[inline]
+    fn filtered_tap_ready(&self, center: i32, want_lpc: bool) -> bool {
+        if self.filtered_lpc != want_lpc {
+            return false;
+        }
+        let warmup = if self.config.pitch_ratio > 1.0 {
+            POST_WARMUP_FRAMES as usize
+        } else {
+            0
+        };
+        let valid = usize::from(self.filtered_valid).saturating_sub(warmup);
+        if valid >= HISTORY {
+            return true;
+        }
+        let age_minus = (self.write + HISTORY - ring(center.wrapping_sub(1))) % HISTORY;
+        let age_plus = (self.write + HISTORY - ring(center.wrapping_add(1))) % HISTORY;
+        age_minus < valid && age_plus < valid
+    }
+
+    /// Returns `true` if `overlap[slot]` holds a formant-analyzed sample.
+    #[inline]
+    fn overlap_is_lpc(&self, slot: usize) -> bool {
+        ((self.overlap_lpc[slot >> 6] >> (slot & 63)) & 1) != 0
+    }
+
+    /// Records whether `overlap[slot]` holds a formant-analyzed sample.
+    #[inline]
+    fn set_overlap_lpc(&mut self, slot: usize, is_lpc: bool) {
+        let mask = 1_u64 << (slot & 63);
+        if is_lpc {
+            self.overlap_lpc[slot >> 6] |= mask;
+        } else {
+            self.overlap_lpc[slot >> 6] &= !mask;
+        }
+    }
+
+    /// Advances `formant_fade` by one ramp step and resets synthesis at the
+    /// start of a new fade-in.
+    fn step_formant_fade(&mut self, lpc_ready: bool, lower: Q14) -> Q14 {
+        let prev = self.formant_fade;
+        let min_lower = position_of((self.write as i32).wrapping_sub(FORMANT_RAMP_FRAMES as i32));
+        let lower_ready = prev > Q14::ZERO
+            || self.filtered_tap_ready(history::center(lower.min(min_lower)), true);
+        let next =
+            if self.config.formant.enabled && self.lookahead_raw == 0 && lpc_ready && lower_ready {
+                (prev + STAGE_RAMP_STEP).min(Q14::ONE)
+            } else {
+                (prev - STAGE_RAMP_STEP).max(Q14::ZERO)
+            };
+        if prev == Q14::ZERO && next > Q14::ZERO {
+            self.formant.reset_synthesis();
+            self.previous_output = [Q14::ZERO; 2];
+        }
+        self.formant_fade = next;
+        next
+    }
+
+    /// Interpolates the delayed raw history at `position` with the anti-alias
+    /// filter state of `raw_filtered`.
+    #[inline]
+    fn interpolate_raw_filtered(&self, position: Q14) -> Q14 {
+        let valid = usize::from(self.raw_filtered_valid);
+        if valid >= HISTORY {
+            return history::interpolation(&self.raw_filtered, position).0;
+        }
+        if !self.raw_filtered_active {
+            return history::interpolation(&self.filtered, position).0;
+        }
+        let bits = position.to_bits();
+        let center = history::center(position);
+        let fraction = Q14::from_bits(bits.wrapping_sub(center.wrapping_shl(14)));
+        let [left_idx, middle_idx, right_idx] = history::interpolation_indices(center);
+        let tap = |index: usize| {
+            let age = if self.write >= index {
+                self.write - index
+            } else {
+                self.write + HISTORY - index
+            };
+            if age < valid {
+                self.raw_filtered[index]
+            } else {
+                self.filtered[index]
+            }
+        };
+        quadratic(tap(left_idx), tap(middle_idx), tap(right_idx), fraction)
+    }
+
+    /// Reads a sample from `lead` and outputs zero until fresh frames from
+    /// `render_lead` arrive.
+    #[inline]
+    fn read_lead(&self, position: Q14) -> Q14 {
+        if self.lead_valid >= HISTORY {
+            return history::interpolation(&self.lead, position).0;
+        }
+        let (sample, center) = history::interpolation(&self.lead, position);
+        if center > self.write as i32 {
+            return Q14::ZERO;
+        }
+        let margin = self.lead_valid as i32 - (self.write as i32 - center + 2);
+        if margin < 0 {
+            Q14::ZERO
+        } else if margin < 20 {
+            let gain = Q14::from_bits(((margin + 1) * FADE_STEP.to_bits()).min(Q14::ONE.to_bits()));
+            sample.mul(gain)
+        } else {
+            sample
+        }
     }
 
     /// Advances one secondary choir reader and returns its position and ratio.
     ///
-    /// The function selects the delayed period, updates `current_output_period`
-    /// and moves the reader without a crossfade. `voice` must identify a
-    /// secondary choir slot, and `delayed` must be less than HISTORY.
+    /// The function selects the delayed lead period, updates
+    /// `current_output_period` and moves the reader with its crossfade state.
+    /// `voice` must identify a secondary choir slot, and `delayed` must be
+    /// less than HISTORY.
     fn move_choir_reader(&mut self, voice: usize, delayed: usize) -> (Q14, Q14) {
         let offset = self.delays[voice];
         let delay = ring(delayed as i32 - offset);
-        let (period, _) = self.period_for(delay, self.write);
+        let period = self.lead_period_for(delay, self.write);
         self.current_output_period = period;
         let ratio = if period == Q6::ZERO {
             Q14::ONE
         } else {
             self.drift_ratio[voice]
         };
-        let position = self.move_reader(voice, ratio, period, offset, false);
+        self.old_positions[voice] = self.old_positions[voice] + ratio;
+        let position = self.move_reader(voice, ratio, period, offset);
         (position, ratio)
     }
 
@@ -1589,7 +2526,7 @@ impl Resynthesis {
     /// The function does these steps:
     /// 1. It selects the period and the ratio.
     /// 2. It moves the reader and applies the crossfade.
-    /// 3. If formants are enabled, it applies them and the glottal envelope.
+    /// 3. If formants are active or in transition, it applies or blends them.
     /// 4. It stores the Q14 result in the lead history.
     ///
     /// Returns the lead sample and its effective ratio, for the modulation
@@ -1604,26 +2541,79 @@ impl Resynthesis {
             ratio = Q14::ONE;
         }
         if ratio != Q14::ZERO {
-            self.periods[delay] = period.div(ratio);
+            self.lead_periods[delay] = period.div(ratio);
         }
-        self.old_position = self.old_position + ratio;
-        let position = self.move_reader(0, ratio, period, self.delays[0], true);
-        let (mut value, center) = history::interpolation(&self.filtered, position);
-        if self.fade < Q14::ONE {
-            let (old, _) = history::interpolation(&self.filtered, self.old_position);
-            value = value.mul(self.fade) + old.mul(Q14::ONE - self.fade);
-            self.fade = (self.fade + FADE_STEP).min(Q14::ONE);
+        self.old_positions[0] = self.old_positions[0] + ratio;
+        let bounds = self.reader_bounds(period, self.delays[0]);
+        let position = self.step_reader(0, ratio, bounds);
+        let reader_fade = self.fades[0];
+        if reader_fade < Q14::ONE {
+            self.fades[0] = (reader_fade + FADE_STEP).min(Q14::ONE);
         }
-        if self.config.formant.enabled {
-            self.formant_position = center - FORMANT_OFFSET_FRAMES;
+        let (new_value, center) = history::interpolation(&self.filtered, position);
+        let mut value = new_value;
+        let mut raw_ready = self.filtered_tap_ready(center, false);
+        let new_lpc = self.filtered_tap_ready(center, true);
+        let mut lpc_ready = new_lpc;
+        let mut old_value = Q14::ZERO;
+        let mut old_lpc = true;
+        if reader_fade < Q14::ONE {
+            let (old, old_center) = history::interpolation(&self.filtered, self.old_positions[0]);
+            old_value = old;
+            value = value.mul(reader_fade) + old.mul(Q14::ONE - reader_fade);
+            raw_ready &= self.filtered_tap_ready(old_center, false);
+            old_lpc = self.filtered_tap_ready(old_center, true);
+            lpc_ready &= old_lpc;
+        }
+        let steady_off = self.formant_fade == Q14::ZERO && raw_ready;
+        let steady_on = self.config.formant.enabled
+            && self.lookahead_raw == 0
+            && self.formant_fade == Q14::ONE
+            && lpc_ready;
+        if steady_on {
+            self.formant_position = center - self.formant_offset_frames();
             value = Q14::from_bits(self.formant.forward(
                 value.to_bits(),
                 self.formant_position,
                 numeric,
             ));
             value = self.apply_glottal(0, value);
+        } else if !steady_off {
+            let mut raw_value = self.interpolate_raw_filtered(position);
+            if reader_fade < Q14::ONE {
+                let old_raw = self.interpolate_raw_filtered(self.old_positions[0]);
+                raw_value = raw_value.mul(reader_fade) + old_raw.mul(Q14::ONE - reader_fade);
+            }
+            let fade = self.step_formant_fade(lpc_ready, bounds.1);
+            if fade > Q14::ZERO {
+                let lpc_in = if lpc_ready {
+                    self.formant_position = center - self.formant_offset_frames();
+                    value
+                } else {
+                    if new_lpc {
+                        self.formant_position = center - self.formant_offset_frames();
+                    }
+                    let new_part = if new_lpc { new_value } else { Q14::ZERO };
+                    if reader_fade < Q14::ONE {
+                        let old_part = if old_lpc { old_value } else { Q14::ZERO };
+                        new_part.mul(reader_fade) + old_part.mul(Q14::ONE - reader_fade)
+                    } else {
+                        new_part
+                    }
+                };
+                let lpc_value = Q14::from_bits(self.formant.forward(
+                    lpc_in.to_bits(),
+                    self.formant_position,
+                    numeric,
+                ));
+                let lpc_value = self.apply_glottal(0, lpc_value);
+                value = raw_value.mul(Q14::ONE - fade) + lpc_value.mul(fade);
+            } else {
+                value = raw_value;
+            }
         }
         self.lead[write] = value;
+        self.lead_valid = (self.lead_valid + 1).min(HISTORY);
         (value, ratio)
     }
 
@@ -1656,17 +2646,32 @@ impl Resynthesis {
             } else {
                 5
             };
+            let shift = position_of(HISTORY as i32);
             for position in &mut self.positions[..voices] {
-                *position = *position - position_of(HISTORY as i32);
+                *position = *position - shift;
             }
-            self.old_position = self.old_position - position_of(HISTORY as i32);
+            for position in &mut self.old_positions[..voices] {
+                *position = *position - shift;
+            }
         }
         if step.restarted {
+            if self.vibrato_enabled {
+                self.period_filter.reset();
+                self.secular_correction = 1 << 24;
+                self.vibrato_ratio = 1 << 24;
+            }
             self.correction = Q14::ONE;
             self.scale_initialized = false;
             self.dwell = Q14::ZERO;
         }
         if step.acquired {
+            if self.vibrato_enabled {
+                if step.period > Q6::ZERO {
+                    self.period_filter.seed(step.period);
+                } else {
+                    self.period_filter.reset();
+                }
+            }
             self.formant.detection_mode_off();
         }
         if step.tracking_update {
@@ -1692,29 +2697,94 @@ impl Resynthesis {
             }
         }
         self.periods[write] = step.period;
+        self.lead_periods[write] = step.period;
         self.previous_periods[write] = step.previous_period;
         self.ratios[write] = self.correction;
-        self.overlap_index += 1;
-        if self.overlap_index == OVERLAP_FRAMES {
-            self.overlap_index = 0;
+        if self.config.formant.enabled != self.was_formant_enabled {
+            self.was_formant_enabled = self.config.formant.enabled;
+            if self.config.formant.enabled {
+                self.formant.prepare_enable(&self.raw, write);
+            }
         }
-        self.overlap[self.overlap_index] = if self.config.formant.enabled {
-            let previous = self.raw[ring(write as i32 - 1)];
-            Q14::from_bits(self.formant.process_analysis(
-                sample.to_bits(),
-                previous.to_bits(),
-                self.periods.as_slice(),
-                write,
-                step.previous_period.to_bits(),
-            ))
-        } else {
-            self.raw[ring(write as i32 - ANALYSIS_FRAMES as i32)]
-        };
-        // The inverse analysis adds a delay of ANALYSIS_FRAMES. Read ahead by
-        // the same number of frames in the overlap ring. Then the total delay
-        // of the source is OVERLAP_FRAMES in the two formant modes.
-        let overlap_read = (self.overlap_index + ANALYSIS_FRAMES) % OVERLAP_FRAMES;
-        let mut filtered = self.overlap[overlap_read];
+        let (mut filtered, delayed, slot_lpc) =
+            if self.config.latency_mode == LatencyMode::LowLatency {
+                // This mode has no overlap buffer to read ahead. After a disable,
+                // the analysis continues until the synthesis fade is complete.
+                let slot_lpc = self.config.formant.enabled || self.formant_fade > Q14::ZERO;
+                let source = if slot_lpc {
+                    let previous = self.raw[ring(write as i32 - 1)];
+                    Q14::from_bits(self.formant.process_causal_analysis(
+                        sample.to_bits(),
+                        previous.to_bits(),
+                        self.periods.as_slice(),
+                        write,
+                        step.previous_period.to_bits(),
+                    ))
+                } else {
+                    sample
+                };
+                self.lookahead_raw = if self.config.formant.enabled {
+                    0
+                } else {
+                    FORMANT_RAMP_FRAMES as u16
+                };
+                (source, write, slot_lpc)
+            } else {
+                let prev_read = (self.overlap_index + ANALYSIS_FRAMES) % OVERLAP_FRAMES;
+                self.overlap_index += 1;
+                if self.overlap_index == OVERLAP_FRAMES {
+                    self.overlap_index = 0;
+                }
+                self.set_overlap_lpc(self.overlap_index, self.config.formant.enabled);
+                self.overlap[self.overlap_index] = if self.config.formant.enabled {
+                    let previous = self.raw[ring(write as i32 - 1)];
+                    Q14::from_bits(self.formant.process_analysis(
+                        sample.to_bits(),
+                        previous.to_bits(),
+                        self.periods.as_slice(),
+                        write,
+                        step.previous_period.to_bits(),
+                    ))
+                } else {
+                    self.raw[ring(write as i32 - ANALYSIS_FRAMES as i32)]
+                };
+                // The inverse analysis adds a delay of ANALYSIS_FRAMES. Read ahead by
+                // the same number of frames in the overlap ring. Then the total delay
+                // of the source is OVERLAP_FRAMES in the two formant modes.
+                let overlap_read = (self.overlap_index + ANALYSIS_FRAMES) % OVERLAP_FRAMES;
+                if !self.overlap_is_lpc(prev_read) {
+                    self.lookahead_raw -= 1;
+                }
+                let lookahead_tail = (prev_read + FORMANT_RAMP_FRAMES) % OVERLAP_FRAMES;
+                if !self.overlap_is_lpc(lookahead_tail) {
+                    self.lookahead_raw += 1;
+                }
+                (
+                    self.overlap[overlap_read],
+                    ring(write as i32 - OVERLAP_FRAMES as i32),
+                    self.overlap_is_lpc(overlap_read),
+                )
+            };
+        if self.config.formant.enabled && !self.raw_filtered_active {
+            self.raw_post = self.post.clone();
+            self.raw_filtered_active = true;
+            self.raw_filtered_valid = 0;
+        }
+        if self.raw_filtered_active {
+            let mut raw_sample = self.raw[delayed];
+            if self.config.pitch_ratio > 1.0 {
+                for filter in &mut self.raw_post {
+                    raw_sample = filter.process_sample(raw_sample);
+                }
+            } else {
+                for filter in &mut self.raw_post {
+                    raw_sample = filter.bypass_sample(raw_sample);
+                }
+            }
+            self.raw_filtered[write] = raw_sample;
+            self.raw_filtered_dirty = true;
+            self.raw_filtered_valid = (self.raw_filtered_valid + 1).min(HISTORY as u16);
+        }
         if self.config.pitch_ratio > 1.0 {
             for filter in &mut self.post {
                 filtered = filter.process_sample(filtered);
@@ -1725,10 +2795,22 @@ impl Resynthesis {
             }
         }
         self.filtered[write] = filtered;
-        let delayed = ring(write as i32 - OVERLAP_FRAMES as i32);
-        let dry = self.raw[ring(write as i32 - LATENCY_FRAMES as i32)];
+        if self.filtered_lpc == slot_lpc {
+            self.filtered_valid = self.filtered_valid.saturating_add(1).min(FILTERED_SETTLED);
+        } else {
+            self.filtered_lpc = slot_lpc;
+            self.filtered_valid = 1;
+        }
+        if self.config.stereo_output && self.stereo_fade < Q14::ONE {
+            self.stereo_fade = (self.stereo_fade + STAGE_RAMP_STEP).min(Q14::ONE);
+        } else if !self.config.stereo_output && self.stereo_fade > Q14::ZERO {
+            self.stereo_fade = (self.stereo_fade - STAGE_RAMP_STEP).max(Q14::ZERO);
+        }
+        let stereo_fade = self.stereo_fade;
+        let dry_delay = latency_frames(self.config.latency_mode) as i32;
+        let dry = self.raw[ring(write as i32 - dry_delay)];
         let mut mix = [Q14::ZERO; 2];
-        let mut mono = !self.config.stereo_output;
+        let mut mono = stereo_fade == Q14::ZERO;
         let mut final_ratio = Q14::ONE;
         if self.config.mode == MultiVoiceMode::Choir {
             let voice_count = self.config.choir_voices as usize;
@@ -1737,12 +2819,13 @@ impl Resynthesis {
                 let (value, ratio) = self.render_lead(delayed, numeric);
                 final_ratio = ratio;
                 self.voice_ratios[0] = ratio;
-                if self.config.stereo_output {
-                    for (channel, sum) in mix.iter_mut().enumerate() {
-                        *sum = *sum + value.mul(self.pan[0][channel]);
-                    }
-                } else {
+                if mono {
                     mix[0] = mix[0] + value;
+                } else {
+                    let panned = apply_pan(value, self.pan[0], stereo_fade);
+                    for (channel, sum) in mix.iter_mut().enumerate() {
+                        *sum = *sum + panned[channel];
+                    }
                 }
             }
             {
@@ -1754,19 +2837,30 @@ impl Resynthesis {
                     for (lane, position) in positions.iter_mut().enumerate() {
                         (*position, final_ratio) = self.move_choir_reader(voice + lane, delayed);
                     }
-                    let values =
-                        positions.map(|position| history::interpolation(&self.lead, position).0);
-                    // Keep the voice and channel order of each sum.
-                    if self.config.stereo_output {
-                        for (lane, value) in values.into_iter().enumerate() {
-                            let current_voice = voice + lane;
-                            for (channel, sum) in mix.iter_mut().enumerate() {
-                                *sum = *sum + value.mul(self.pan[current_voice][channel]);
-                            }
+                    let mut values = [Q14::ZERO; 4];
+                    for (lane, value) in values.iter_mut().enumerate() {
+                        let current_voice = voice + lane;
+                        let mut sample = self.read_lead(positions[lane]);
+                        let fade = self.fades[current_voice];
+                        if fade < Q14::ONE {
+                            let old = self.read_lead(self.old_positions[current_voice]);
+                            sample = sample.mul(fade) + old.mul(Q14::ONE - fade);
+                            self.fades[current_voice] = (fade + FADE_STEP).min(Q14::ONE);
                         }
-                    } else {
+                        *value = sample;
+                    }
+                    // Keep the voice and channel order of each sum.
+                    if mono {
                         for value in values {
                             mix[0] = mix[0] + value;
+                        }
+                    } else {
+                        for (lane, value) in values.into_iter().enumerate() {
+                            let current_voice = voice + lane;
+                            let panned = apply_pan(value, self.pan[current_voice], stereo_fade);
+                            for (channel, sum) in mix.iter_mut().enumerate() {
+                                *sum = *sum + panned[channel];
+                            }
                         }
                     }
                     voice += 4;
@@ -1776,17 +2870,25 @@ impl Resynthesis {
                 for voice in voice..voice_count {
                     let (position, ratio) = self.move_choir_reader(voice, delayed);
                     final_ratio = ratio;
-                    let (value, _) = history::interpolation(&self.lead, position);
-                    if self.config.stereo_output {
-                        for (channel, sum) in mix.iter_mut().enumerate() {
-                            *sum = *sum + value.mul(self.pan[voice][channel]);
-                        }
-                    } else {
+                    let mut value = self.read_lead(position);
+                    let fade = self.fades[voice];
+                    if fade < Q14::ONE {
+                        let old = self.read_lead(self.old_positions[voice]);
+                        value = value.mul(fade) + old.mul(Q14::ONE - fade);
+                        self.fades[voice] = (fade + FADE_STEP).min(Q14::ONE);
+                    }
+                    if mono {
                         mix[0] = mix[0] + value;
+                    } else {
+                        let panned = apply_pan(value, self.pan[voice], stereo_fade);
+                        for (channel, sum) in mix.iter_mut().enumerate() {
+                            *sum = *sum + panned[channel];
+                        }
                     }
                 }
             }
         } else {
+            self.lead_valid = 0;
             let (period, ratio) = self.period_for(delayed, write);
             self.current_output_period = period;
             let counter = self.control_counter;
@@ -1805,6 +2907,10 @@ impl Resynthesis {
                 }
             }
             let bounds = self.reader_bounds(period, 0);
+            let mut slot_positions = [Q14::ZERO; 5];
+            let mut slot_fades = [Q14::ONE; 5];
+            let mut raw_ready = true;
+            let mut lpc_ready = true;
             for slot in 0..5 {
                 let mut current: Q14 = if slot == 0 {
                     ratio
@@ -1817,40 +2923,70 @@ impl Resynthesis {
                 }
                 final_ratio = current;
                 self.voice_ratios[slot] = current;
-                let position = self.step_reader(slot, current, bounds, false);
-                // If the Q12 gain or the stereo pan is zero, the voice adds
-                // zero to the mix.
-                if slot > 0 {
-                    let voice = slot - 1;
-                    let pan = self.harmony_pan[voice];
-                    let silent_pan =
-                        self.config.stereo_output && (pan[0].to_bits() | pan[1].to_bits()) == 0;
-                    if self.harmony_gains[voice] == Q12::ZERO || silent_pan {
-                        continue;
-                    }
+                self.old_positions[slot] = self.old_positions[slot] + current;
+                let position = self.step_reader(slot, current, bounds);
+                let fade = self.fades[slot];
+                if fade < Q14::ONE {
+                    self.fades[slot] = (fade + FADE_STEP).min(Q14::ONE);
                 }
-                let (mut value, _) = history::interpolation(&self.filtered, position);
-                if slot > 0 {
-                    value = value.mul(self.harmony_gains[slot - 1]);
-                    if !self.config.stereo_output {
+                slot_positions[slot] = position;
+                slot_fades[slot] = fade;
+                // If the voice adds zero to the two channels, do not read the
+                // audio history.
+                if slot > 0 && self.is_harmony_voice_silent(slot - 1, stereo_fade) {
+                    if self.filtered_valid < FILTERED_SETTLED {
+                        let center = history::center(position);
+                        raw_ready &= self.filtered_tap_ready(center, false);
+                        lpc_ready &= self.filtered_tap_ready(center, true);
+                        if fade < Q14::ONE {
+                            let old_center = history::center(self.old_positions[slot]);
+                            raw_ready &= self.filtered_tap_ready(old_center, false);
+                            lpc_ready &= self.filtered_tap_ready(old_center, true);
+                        }
+                    }
+                    continue;
+                }
+                let (mut value, center) = history::interpolation(&self.filtered, position);
+                raw_ready &= self.filtered_tap_ready(center, false);
+                lpc_ready &= self.filtered_tap_ready(center, true);
+                if fade < Q14::ONE {
+                    let (old, old_center) =
+                        history::interpolation(&self.filtered, self.old_positions[slot]);
+                    value = value.mul(fade) + old.mul(Q14::ONE - fade);
+                    raw_ready &= self.filtered_tap_ready(old_center, false);
+                    lpc_ready &= self.filtered_tap_ready(old_center, true);
+                }
+                if mono {
+                    if slot > 0 {
+                        value = value.mul(self.harmony_gains[slot - 1]);
                         value = value.mul(self.harmony_gain);
                     }
-                }
-                if self.config.stereo_output {
-                    for (channel, sum) in mix.iter_mut().enumerate() {
-                        *sum = *sum
-                            + if slot > 0 {
-                                value.mul(self.harmony_pan[slot - 1][channel])
-                            } else {
-                                value
-                            };
-                    }
-                } else {
                     mix[0] = mix[0] + value;
+                } else {
+                    let panned = if slot > 0 {
+                        value = value.mul(self.harmony_gains[slot - 1]);
+                        apply_harmony_pan(
+                            value,
+                            self.harmony_gain,
+                            self.harmony_pan[slot - 1],
+                            stereo_fade,
+                        )
+                    } else {
+                        [value, value]
+                    };
+                    for (channel, sum) in mix.iter_mut().enumerate() {
+                        *sum = *sum + panned[channel];
+                    }
                 }
             }
-            if self.config.formant.enabled {
-                self.formant_position = (self.positions[0].to_bits() >> 14) - FORMANT_OFFSET_FRAMES;
+            let steady_off = self.formant_fade == Q14::ZERO && raw_ready;
+            let steady_on = self.config.formant.enabled
+                && self.lookahead_raw == 0
+                && self.formant_fade == Q14::ONE
+                && lpc_ready;
+            if steady_on {
+                self.formant_position =
+                    (self.positions[0].to_bits() >> 14) - self.formant_offset_frames();
                 // If Choir changed only channel zero before a switch to
                 // Harmony, synthesize the two channels until their histories
                 // are equal.
@@ -1879,7 +3015,144 @@ impl Resynthesis {
                     }
                     mono = mono && mix[0] == mix[1];
                 }
+            } else if !steady_off {
+                let mut raw_mix = [Q14::ZERO; 2];
+                for slot in 0..5 {
+                    if slot > 0 && self.is_harmony_voice_silent(slot - 1, stereo_fade) {
+                        continue;
+                    }
+                    let mut value = self.interpolate_raw_filtered(slot_positions[slot]);
+                    let fade = slot_fades[slot];
+                    if fade < Q14::ONE {
+                        let old = self.interpolate_raw_filtered(self.old_positions[slot]);
+                        value = value.mul(fade) + old.mul(Q14::ONE - fade);
+                    }
+                    if mono {
+                        if slot > 0 {
+                            value = value.mul(self.harmony_gains[slot - 1]);
+                            value = value.mul(self.harmony_gain);
+                        }
+                        raw_mix[0] = raw_mix[0] + value;
+                    } else {
+                        let panned = if slot > 0 {
+                            value = value.mul(self.harmony_gains[slot - 1]);
+                            apply_harmony_pan(
+                                value,
+                                self.harmony_gain,
+                                self.harmony_pan[slot - 1],
+                                stereo_fade,
+                            )
+                        } else {
+                            [value, value]
+                        };
+                        for (channel, sum) in raw_mix.iter_mut().enumerate() {
+                            *sum = *sum + panned[channel];
+                        }
+                    }
+                }
+                let fade = self.step_formant_fade(lpc_ready, bounds.1);
+                if fade > Q14::ZERO {
+                    let lead_center = self.positions[0].to_bits() >> 14;
+                    if lpc_ready {
+                        self.formant_position = lead_center - self.formant_offset_frames();
+                    } else {
+                        if self.filtered_tap_ready(history::center(self.positions[0]), true) {
+                            self.formant_position = lead_center - self.formant_offset_frames();
+                        }
+                        mix = [Q14::ZERO; 2];
+                        for slot in 0..5 {
+                            if slot > 0 && self.is_harmony_voice_silent(slot - 1, stereo_fade) {
+                                continue;
+                            }
+                            let (new_val, new_c) =
+                                history::interpolation(&self.filtered, slot_positions[slot]);
+                            let new_part = if self.filtered_tap_ready(new_c, true) {
+                                new_val
+                            } else {
+                                Q14::ZERO
+                            };
+                            let vfade = slot_fades[slot];
+                            let mut value = if vfade < Q14::ONE {
+                                let (old_val, old_c) = history::interpolation(
+                                    &self.filtered,
+                                    self.old_positions[slot],
+                                );
+                                let old_part = if self.filtered_tap_ready(old_c, true) {
+                                    old_val
+                                } else {
+                                    Q14::ZERO
+                                };
+                                new_part.mul(vfade) + old_part.mul(Q14::ONE - vfade)
+                            } else {
+                                new_part
+                            };
+                            if mono {
+                                if slot > 0 {
+                                    value = value.mul(self.harmony_gains[slot - 1]);
+                                    value = value.mul(self.harmony_gain);
+                                }
+                                mix[0] = mix[0] + value;
+                            } else {
+                                let panned = if slot > 0 {
+                                    value = value.mul(self.harmony_gains[slot - 1]);
+                                    apply_harmony_pan(
+                                        value,
+                                        self.harmony_gain,
+                                        self.harmony_pan[slot - 1],
+                                        stereo_fade,
+                                    )
+                                } else {
+                                    [value, value]
+                                };
+                                for (channel, sum) in mix.iter_mut().enumerate() {
+                                    *sum = *sum + panned[channel];
+                                }
+                            }
+                        }
+                    }
+                    if mono
+                        && self.formant.histories_match()
+                        && self.previous_output[0] == self.previous_output[1]
+                    {
+                        let value = Q14::from_bits(self.formant.forward_mono(
+                            mix[0].to_bits(),
+                            self.formant_position,
+                            numeric,
+                        ));
+                        let value = self.apply_glottal(0, value);
+                        self.previous_output[1] = value;
+                        mix[0] = raw_mix[0].mul(Q14::ONE - fade) + value.mul(fade);
+                    } else {
+                        if mono {
+                            mix[1] = mix[0];
+                            raw_mix[1] = raw_mix[0];
+                        }
+                        let mut lpc_mix = self
+                            .formant
+                            .forward_stereo(mix.map(Q14::to_bits), self.formant_position, numeric)
+                            .map(Q14::from_bits);
+                        for (channel, value) in lpc_mix.iter_mut().enumerate() {
+                            *value = self.apply_glottal(channel, *value);
+                            mix[channel] =
+                                raw_mix[channel].mul(Q14::ONE - fade) + (*value).mul(fade);
+                        }
+                        mono = mono && mix[0] == mix[1];
+                    }
+                } else {
+                    mix = raw_mix;
+                }
             }
+        }
+        if self.raw_filtered_active
+            && !self.config.formant.enabled
+            && self.formant_fade == Q14::ZERO
+            && (self.config.latency_mode == LatencyMode::LowLatency
+                || self.overlap_lpc == [0; OVERLAP_WORDS])
+            && !self.filtered_lpc
+            && self.filtered_valid == FILTERED_SETTLED
+        {
+            self.raw_filtered_active = false;
+            self.raw_filtered_valid = 0;
         }
         if self.modulation != 0 {
             if self.current_output_period != Q6::ZERO {
